@@ -1,0 +1,4 @@
+# dsh bundle patch: inserts the Better Markdown Reading reader into a profile.
+- insert:
+    - id: better-markdown-reading
+      name: 'dsh-better-markdown-reading'

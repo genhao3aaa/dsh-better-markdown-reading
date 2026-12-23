@@ -1,0 +1,78 @@
+{
+  "name": "dsh-better-markdown-reading",
+  "version": "1.0.0",
+  "description": "Better Markdown Reading for DeepSeek Harness: calm typography, typeset math in the outline, reading themes, in-place annotations, document search, and selection-to-Agent.",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "lib",
+    "src",
+    "locale",
+    "docs",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh.md",
+    "LICENSE",
+    "scripts/build.mjs",
+    "scripts/check.mjs"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:watch": "node scripts/build.mjs --watch",
+    "check": "node scripts/check.mjs",
+    "test": "node scripts/check.mjs"
+  },
+  "engines": {
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.1 <5"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-sidebar-documentpreview"
+      ],
+      "platform": "web"
+    }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "markdown",
+    "markdown-reader",
+    "reading",
+    "typography",
+    "annotations",
+    "katex"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/genhao3aaa/dsh-better-markdown-reading.git"
+  },
+  "homepage": "https://github.com/genhao3aaa/dsh-better-markdown-reading#readme",
+  "bugs": {
+    "url": "https://github.com/genhao3aaa/dsh-better-markdown-reading/issues"
+  },
+  "author": "genhao3aaa"
+}

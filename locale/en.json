@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Better Markdown Reading",
+    "description": "A calmer reader for Markdown file previews in DSH: tune font, size, line height, paragraph spacing, measure, and reading background; the outline typesets KaTeX formulas found in headings and stays light while you scroll; find in document; highlight and annotate in place with five colors; or select a passage and ask the Agent. Open a .md or .markdown file in the right sidebar to start in Deep Read, and switch back to the built-in Markdown viewer from the preview header. Settings and annotations stay in local browser storage; a passage enters the conversation only when you send or append a question."
+  }
+}
