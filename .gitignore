@@ -16,6 +16,8 @@ coverage/
 *.pem
 *.key
 *.local
+crash-audit/
+team/
 
 # OS and editor files
 .DS_Store

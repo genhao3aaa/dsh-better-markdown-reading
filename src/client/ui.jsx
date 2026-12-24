@@ -1,5 +1,5 @@
 /** Reader UI surfaces: floating panels, settings, outline, annotations, Ask panel and toast. */
-import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   CONTENT_WIDTH, FONT_OPTIONS, FONT_SIZE, HIGHLIGHT_COLORS, LINE_HEIGHT, MAX_NOTE_LENGTH, PARAGRAPH_GAP,
@@ -337,8 +337,31 @@ export function SelectionToolbar({ anchor, vars, t, canAsk, onAnnotate, onAsk })
   )
 }
 
+/**
+ * One outline row. Heading models are reused across section changes, so memo
+ * skips every row whose current/autofocus state did not change while scrolling
+ * and leaves its already-hydrated KaTeX HTML untouched.
+ */
+const OutlineItem = memo(function OutlineItem({ heading, current, autoFocus, onJump }) {
+  return (
+    <button
+      type="button"
+      className={cx('bmr-outline-item', current && 'is-current', `bmr-outline-level-${heading.level}`)}
+      style={{ paddingLeft: `${12 + Math.max(0, heading.level - 1) * 13}px` }}
+      aria-current={current ? 'location' : undefined}
+      data-autofocus={autoFocus ? '' : undefined}
+      title={heading.text}
+      aria-label={heading.text}
+      onClick={() => onJump(heading)}
+    >
+      <span className="bmr-outline-dot" aria-hidden="true" />
+      <span className="bmr-outline-text"><HeadingContent heading={heading} /></span>
+    </button>
+  )
+})
+
 /** Clickable outline generated from the rendered article headings. */
-export function OutlinePanel({ headings, currentId, onJump, onClose, t }) {
+export const OutlinePanel = memo(function OutlinePanel({ headings, currentId, onJump, onClose, t }) {
   return (
     <>
       <PanelHeader title={t('outline.label')} meta={headings.length} icon={<IconList size={16} />} onClose={onClose} closeLabel={t('close')} />
@@ -353,19 +376,10 @@ export function OutlinePanel({ headings, currentId, onJump, onClose, t }) {
             {headings.map((heading, index) => {
               const current = heading.id === currentId
               return (
-                <button
-                  key={heading.id} type="button"
-                  className={cx('bmr-outline-item', current && 'is-current', `bmr-outline-level-${heading.level}`)}
-                  style={{ paddingLeft: `${12 + Math.max(0, heading.level - 1) * 13}px` }}
-                  aria-current={current ? 'location' : undefined}
-                  data-autofocus={current || (!currentId && index === 0) ? '' : undefined}
-                  title={heading.text}
-                  aria-label={heading.text}
-                  onClick={() => onJump(heading)}
-                >
-                  <span className="bmr-outline-dot" aria-hidden="true" />
-                  <span className="bmr-outline-text"><HeadingContent heading={heading} /></span>
-                </button>
+                <OutlineItem
+                  key={heading.id} heading={heading} current={current}
+                  autoFocus={current || (!currentId && index === 0)} onJump={onJump}
+                />
               )
             })}
           </nav>
@@ -373,7 +387,7 @@ export function OutlinePanel({ headings, currentId, onJump, onClose, t }) {
       </div>
     </>
   )
-}
+})
 
 /** Compact find bar: live count, Enter/Shift+Enter stepping and Esc close. */
 export function SearchPanel({ query, count, index, capped, onChange, onNext, onPrev, onClose, t }) {
@@ -417,7 +431,7 @@ export function SearchPanel({ query, count, index, capped, onChange, onNext, onP
 }
 
 /** Annotation list with jump, delete and Markdown export actions. */
-export function NotesPanel({ annotations, resolvedMap, onJump, onDelete, onCopyAll, onClose, t }) {
+export const NotesPanel = memo(function NotesPanel({ annotations, resolvedMap, onJump, onDelete, onCopyAll, onClose, t }) {
   const sorted = useMemo(() => [...annotations].sort((a, b) => {
     const aStart = resolvedMap[a.id]?.start ?? Number.MAX_SAFE_INTEGER
     const bStart = resolvedMap[b.id]?.start ?? Number.MAX_SAFE_INTEGER
@@ -481,7 +495,7 @@ export function NotesPanel({ annotations, resolvedMap, onJump, onDelete, onCopyA
       ) : null}
     </>
   )
-}
+})
 
 /** In-place annotation editor. Every edit is committed immediately, so closing never loses a note. */
 export function AnnotationCard({ annotation, canAsk, saveState = 'saved', onChange, onClose, onAsk, onDelete, t }) {
@@ -542,8 +556,8 @@ export function AskPanel({ payload, draft, hasAttachments = false, canAsk, onSub
   const submit = useCallback(() => {
     setTouched(true)
     if (empty || !canAsk) return
-    onSubmit(question.trim())
-  }, [canAsk, empty, onSubmit, question])
+    onSubmit(question.trim(), { hasExistingText: hasText, hasContent: hasDraft })
+  }, [canAsk, empty, hasDraft, hasText, onSubmit, question])
   const onKeyDown = useCallback(event => {
     if (event.key !== 'Enter' || event.shiftKey) return
     if (event.nativeEvent?.isComposing || event.keyCode === 229) return

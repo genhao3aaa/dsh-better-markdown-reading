@@ -30,9 +30,59 @@ export function parseFrontmatterRows(source) {
   return rows
 }
 
+const ASCII_CLASS = new Uint8Array(128)
+for (let code = 48; code <= 57; code += 1) ASCII_CLASS[code] = 1
+for (let code = 65; code <= 90; code += 1) ASCII_CLASS[code] = 1
+for (let code = 97; code <= 122; code += 1) ASCII_CLASS[code] = 1
+ASCII_CLASS[39] = 2 // apostrophe joins a word
+ASCII_CLASS[60] = 3 // '<' may open an HTML tag
+
+/**
+ * Count visible CJK characters and Latin words in one allocation-free pass.
+ * The original pipeline ran separate HTML-tag and symbol replacements and then
+ * two global match arrays over the same string; here HTML spans are skipped and
+ * stripped symbols / other punctuation act as word separators directly.
+ * Hyphens are separators because the original symbol pass removed every '-'.
+ */
+function countVisibleUnits(text) {
+  let cjk = 0
+  let words = 0
+  let state = 0 // 0 outside a word, 1 inside, 2 after an in-word apostrophe
+  const length = text.length
+  for (let index = 0; index < length; index += 1) {
+    const code = text.charCodeAt(index)
+    if (code < 128) {
+      const kind = ASCII_CLASS[code]
+      if (kind === 1) {
+        if (state === 0) words += 1
+        state = 1
+      } else if (kind === 2) {
+        state = state === 1 ? 2 : 0
+      } else if (kind === 3) {
+        const close = text.indexOf('>', index + 1)
+        if (close > index + 1) index = close
+        state = 0
+      } else {
+        state = 0
+      }
+    } else if ((code >= 0x3400 && code <= 0x9FFF) || (code >= 0xF900 && code <= 0xFAFF)) {
+      cjk += 1
+      state = 0
+    } else if (code === 0x2019) {
+      state = state === 1 ? 2 : 0
+    } else {
+      state = 0
+    }
+  }
+  return { cjk, words }
+}
+
 /** Rough reading statistics: CJK characters plus Latin word tokens, ignoring markup and formulas. */
 export function countReadingStats(text) {
   if (typeof text !== 'string' || text.trim() === '') return { units: 0, minutes: 0, cjk: 0, words: 0 }
+  // The first seven stages are the original passes in the original order.
+  // The HTML-tag and symbol passes are folded into countVisibleUnits: both only
+  // turn characters into separators, and the scanner never joins across them.
   const visible = text
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/\$\$[\s\S]*?\$\$/g, ' ')
@@ -41,10 +91,7 @@ export function countReadingStats(text) {
     .replace(/\$(?!\s)[^$\n]+?\$/g, ' ')
     .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/[#>*_`~|\-]/g, ' ')
-  const cjk = (visible.match(/[\u3400-\u9FFF\uF900-\uFAFF]/g) ?? []).length
-  const words = (visible.match(/[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*/g) ?? []).length
+  const { cjk, words } = countVisibleUnits(visible)
   const units = cjk + words
   if (units === 0) return { units: 0, minutes: 0, cjk: 0, words: 0 }
   const minutes = Math.max(1, Math.ceil(cjk / 350 + words / 220))
@@ -129,16 +176,7 @@ function clampNumber(value, min, max) {
   return Math.min(max, Math.max(min, value))
 }
 
-function boundaryOffset(index, range, edge) {
-  const container = edge === 'start' ? range.startContainer : range.endContainer
-  const offset = edge === 'start' ? range.startOffset : range.endOffset
-  if (container.nodeType === 3) {
-    const entry = index.byNode.get(container)
-    if (entry !== undefined) {
-      const local = clampNumber(offset, 0, entry.text.length)
-      return edge === 'start' ? entry.start + local : entry.start + local
-    }
-  }
+function linearIntersectionBoundary(index, range, edge) {
   let first = null
   let last = null
   for (const entry of index.entries) {
@@ -150,6 +188,51 @@ function boundaryOffset(index, range, edge) {
   }
   if (first === null || last === null) return null
   return edge === 'start' ? first.start : last.end
+}
+
+function boundaryOffset(index, range, edge) {
+  const container = edge === 'start' ? range.startContainer : range.endContainer
+  const offset = edge === 'start' ? range.startOffset : range.endOffset
+  if (container.nodeType === 3) {
+    const entry = index.byNode.get(container)
+    if (entry !== undefined) {
+      const local = clampNumber(offset, 0, entry.text.length)
+      return entry.start + local
+    }
+  }
+  // Element container: the old path tested every text entry with
+  // intersectsNode() (thousands of calls for a triple-click/select-all range).
+  // Entries are in document order and a text node cannot straddle an element
+  // boundary, so comparePoint() makes the two edges binary-searchable.
+  if (range.collapsed || index.entries.length === 0) return null
+  const entries = index.entries
+  const count = entries.length
+  try {
+    if (typeof range.comparePoint === 'function') {
+      if (edge === 'start') {
+        let low = 0
+        let high = count
+        while (low < high) {
+          const middle = (low + high) >> 1
+          if (range.comparePoint(entries[middle].node, 0) < 0) low = middle + 1
+          else high = middle
+        }
+        if (low >= count || range.comparePoint(entries[low].node, 0) !== 0) return null
+        return entries[low].start
+      }
+      let low = 0
+      let high = count
+      while (low < high) {
+        const middle = (low + high) >> 1
+        if (range.comparePoint(entries[middle].node, 0) <= 0) low = middle + 1
+        else high = middle
+      }
+      const last = low - 1
+      if (last < 0 || !range.intersectsNode(entries[last].node)) return null
+      return entries[last].end
+    }
+  } catch { /* fall through to the original linear scan */ }
+  return linearIntersectionBoundary(index, range, edge)
 }
 
 /**
@@ -214,34 +297,72 @@ export function createRangeForOffsets(index, start, end) {
 
 /**
  * Re-locate a stored annotation in the current document text.
- * Exact offsets win; otherwise occurrence search scores surrounding context and distance.
+ * Exact offsets win. Otherwise occurrences are visited from the stored offset
+ * outwards, nearest first. A full prefix+suffix match is optimal and ends the
+ * search immediately; for documents with at most 6000 occurrences this yields
+ * exactly the old left-to-right score/distance result (ties prefer leftmost).
+ * With more than 6000 occurrences the inspected set is the nearest 6000 rather
+ * than the leftmost 6000, keeping shifted annotations anchored near their source.
  * @returns {{start:number,end:number}|null}
  */
 export function resolveAnnotation(index, annotation) {
   if (!index || typeof annotation?.quote !== 'string' || annotation.quote === '') return null
   const { quote, prefix = '', suffix = '' } = annotation
-  if (quote.length > index.text.length) return null
+  const text = index.text
+  if (quote.length > text.length) return null
   const expectedStart = Number.isFinite(annotation.start) ? Math.max(0, Math.trunc(annotation.start)) : -1
-  if (expectedStart >= 0 && expectedStart + quote.length <= index.text.length
-    && index.text.slice(expectedStart, expectedStart + quote.length) === quote) {
+  if (expectedStart >= 0 && expectedStart + quote.length <= text.length
+    && text.slice(expectedStart, expectedStart + quote.length) === quote) {
     return { start: expectedStart, end: expectedStart + quote.length }
   }
-  let from = 0
+  const maxScore = prefix.length + suffix.length
+  let left = expectedStart >= 0 ? text.lastIndexOf(quote, Math.min(expectedStart, text.length)) : -1
+  let right = -1
+  let rightKnown = false
   let best = null
   let bestScore = -1
   let bestDistance = Number.POSITIVE_INFINITY
   let inspected = 0
   while (inspected < 6000) {
-    const at = index.text.indexOf(quote, from)
-    if (at < 0) break
+    let at
+    let takeLeft = false
+    if (expectedStart < 0) {
+      if (!rightKnown) { right = text.indexOf(quote, 0); rightKnown = true }
+      if (right < 0) break
+      at = right
+    } else if (left < 0) {
+      if (!rightKnown) { right = text.indexOf(quote, expectedStart); rightKnown = true }
+      if (right < 0) break
+      at = right
+    } else {
+      const leftDistance = expectedStart - left
+      if (!rightKnown) {
+        // Only probe the window in which a right occurrence could be closer
+        // than the current left candidate.
+        const windowLength = leftDistance - 1 + quote.length
+        if (windowLength > 0 && expectedStart < text.length) {
+          const offset = text.slice(expectedStart, Math.min(text.length, expectedStart + windowLength)).indexOf(quote)
+          if (offset >= 0 && offset < leftDistance) {
+            right = expectedStart + offset
+            rightKnown = true
+          }
+        }
+      }
+      if (rightKnown && right >= 0 && right - expectedStart < leftDistance) {
+        at = right
+      } else {
+        at = left
+        takeLeft = true
+      }
+    }
     inspected += 1
     const end = at + quote.length
     let prefixMatch = 0
     while (prefixMatch < prefix.length && at - prefixMatch - 1 >= 0
-      && index.text[at - prefixMatch - 1] === prefix[prefix.length - prefixMatch - 1]) prefixMatch += 1
+      && text[at - prefixMatch - 1] === prefix[prefix.length - prefixMatch - 1]) prefixMatch += 1
     let suffixMatch = 0
-    while (suffixMatch < suffix.length && end + suffixMatch < index.text.length
-      && index.text[end + suffixMatch] === suffix[suffixMatch]) suffixMatch += 1
+    while (suffixMatch < suffix.length && end + suffixMatch < text.length
+      && text[end + suffixMatch] === suffix[suffixMatch]) suffixMatch += 1
     const score = prefixMatch + suffixMatch
     const distance = expectedStart >= 0 ? Math.abs(at - expectedStart) : at
     if (score > bestScore || (score === bestScore && distance < bestDistance)) {
@@ -249,7 +370,11 @@ export function resolveAnnotation(index, annotation) {
       bestScore = score
       bestDistance = distance
     }
-    from = at + 1
+    // Nearest-first visit plus a maximum score means no later candidate can
+    // beat this one; an equal-score candidate cannot be closer.
+    if (score === maxScore) break
+    if (takeLeft) left = left > 0 ? text.lastIndexOf(quote, left - 1) : -1
+    else { right = text.indexOf(quote, at + 1); rightKnown = true }
   }
   return best
 }
@@ -264,7 +389,24 @@ export function mergeClientRects(input) {
   valid.sort((a, b) => a.top - b.top || a.left - b.left)
   const lines = []
   for (const rect of valid) {
-    const line = lines.find(candidate => Math.abs(candidate.top - rect.top) <= Math.max(2, Math.min(candidate.height, rect.height) * 0.42))
+    // Lines are appended in non-decreasing top order. Lower-bound the window
+    // whose top can still match, then scan only that handful of candidates.
+    const reach = Math.max(2, rect.height * 0.42)
+    let low = 0
+    let high = lines.length
+    while (low < high) {
+      const middle = (low + high) >> 1
+      if (lines[middle].top < rect.top - reach) low = middle + 1
+      else high = middle
+    }
+    let line
+    for (let index = low; index < lines.length; index += 1) {
+      const candidate = lines[index]
+      if (Math.abs(candidate.top - rect.top) <= Math.max(2, Math.min(candidate.height, rect.height) * 0.42)) {
+        line = candidate
+        break
+      }
+    }
     if (line === undefined) {
       lines.push({ top: rect.top, bottom: rect.bottom, height: rect.height, items: [rect] })
     } else {
@@ -297,7 +439,9 @@ export function mergeClientRects(input) {
     }
     flush()
   }
-  return merged.sort((a, b) => a.top - b.top || a.left - b.left)
+  // Lines were created in non-decreasing top order and each emits left to
+  // right, so `merged` is already sorted by (top, left).
+  return merged
 }
 
 /** Clear all native selection ranges when supported. */

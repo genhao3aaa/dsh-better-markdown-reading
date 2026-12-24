@@ -14,10 +14,11 @@ import {
   rgbToHex, saveAnnotations, saveSettings,
 } from '../src/client/storage.js'
 import {
-  countReadingStats, findTextMatches, mergeClientRects, parseFrontmatterRows, resolveAnnotation, splitFrontmatter,
+  countReadingStats, findTextMatches, mergeClientRects, parseFrontmatterRows, resolveAnnotation, selectionToAnchor,
+  splitFrontmatter,
 } from '../src/client/markdown-dom.js'
 import {
-  collectHeadingModels, extractHeadingContent, findHeadingPlainTextForRange, headingMathLabel,
+  collectHeadingModels, extractHeadingContent, findHeadingPlainTextForRange, headingMathHtml, headingMathLabel,
   joinHeadingSegments, normalizeHeadingText, plainTextFromHeading,
 } from '../src/client/heading-model.js'
 import { findActiveHeading, offsetsFromRects, progressPercent, scrollProgress } from '../src/client/scroll-metrics.js'
@@ -163,6 +164,51 @@ assert.deepEqual(findTextMatches('aaaa', 'aa', 1), [{ start: 0, end: 2 }])
 assert.deepEqual(findTextMatches('anything', '   '), [])
 assert.equal(findTextMatches('x'.repeat(MAX_SEARCH_MATCHES + 4), 'x', MAX_SEARCH_MATCHES + 1).length, MAX_SEARCH_MATCHES + 1)
 
+// The scanner-based stats path must stay byte-for-byte equivalent to the old pipeline.
+function legacyReadingStats(text) {
+  if (typeof text !== 'string' || text.trim() === '') return { units: 0, minutes: 0, cjk: 0, words: 0 }
+  const visible = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\$\$[\s\S]*?\$\$/g, ' ')
+    .replace(/\\\([\s\S]*?\\\)/g, ' ')
+    .replace(/\\\[[\s\S]*?\\\]/g, ' ')
+    .replace(/\$(?!\s)[^$\n]+?\$/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[#>*_`~|\-]/g, ' ')
+  const cjk = (visible.match(/[\u3400-\u9FFF\uF900-\uFAFF]/g) ?? []).length
+  const words = (visible.match(/[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*/g) ?? []).length
+  const units = cjk + words
+  if (units === 0) return { units: 0, minutes: 0, cjk: 0, words: 0 }
+  return { units, minutes: Math.max(1, Math.ceil(cjk / 350 + words / 220)), cjk, words }
+}
+const statsCorpus = [
+  '', '   \n\t', 'plain words', '中文测试电子转移', 'co-operate well-known', "don't can't rock’n’roll",
+  '<div class="x">hello</div> world', 'a<b>c</b>d', 'a<>b', '<unclosed tag', 'x < y > z',
+  '```js\nconst hidden = 42\n```\nvisible text', 'before $$E=mc^2$$ after', 'inline $x^2$ okay',
+  '$ spaced$ no math', '`code` # heading > quote | pipe ~ tilde _under_ **bold**',
+  '[link label](https://example.com) and ![alt text](img.png)', '\\(hidden\\) \\[hidden\\]',
+  '中文English mixed 123 numbers', 'emoji 😀 and 日本語', '---', '***', 'a\nb\nc',
+]
+for (const sample of statsCorpus) {
+  assert.deepEqual(countReadingStats(sample), legacyReadingStats(sample), `stats parity: ${JSON.stringify(sample)}`)
+}
+// Deterministic random token soup covers boundary cases (apostrophes, tags, math delimiters).
+let statsSeed = 0x1234abcd
+const randomPart = () => {
+  statsSeed = (Math.imul(statsSeed, 1664525) + 1013904223) >>> 0
+  return statsSeed / 0x100000000
+}
+const atoms = ['a', 'Z', '9', '中', '文', ' ', '-', "'", '’', '<', '>', '$', '`', '#', '|', '~', '*', '_', '\\', '(', ')', '[', ']', '!', '\n', 'link']
+for (let round = 0; round < 400; round += 1) {
+  let sample = ''
+  const count = 1 + Math.floor(randomPart() * 40)
+  for (let index = 0; index < count; index += 1) sample += atoms[Math.floor(randomPart() * atoms.length)]
+  assert.deepEqual(countReadingStats(sample), legacyReadingStats(sample), `random stats parity: ${JSON.stringify(sample)}`)
+}
+for (const odd of [undefined, null, 42, {}, []]) assert.deepEqual(countReadingStats(odd), { units: 0, minutes: 0, cjk: 0, words: 0 })
+
 // ── Annotation anchoring and geometry merging ──────────────────────────
 const index = { text: 'xx aatargetbb yy target zz' }
 assert.deepEqual(resolveAnnotation(index, { start: 999, quote: 'target', prefix: 'aa', suffix: 'bb' }), { start: 5, end: 11 })
@@ -176,6 +222,39 @@ const merged = mergeClientRects([
 assert.equal(merged.length, 2)
 assert.equal(merged[0].width, 80)
 assert.equal(merged[1].top, 50)
+assert.deepEqual(resolveAnnotation({ text: 'target x target' }, { start: 12, quote: 'target' }), { start: 9, end: 15 })
+assert.deepEqual(resolveAnnotation({ text: 'target--target' }, { start: 4, quote: 'target' }), { start: 0, end: 6 })
+assert.deepEqual(resolveAnnotation({ text: 'ab target cd' }, { quote: 'target' }), { start: 3, end: 9 })
+assert.deepEqual(resolveAnnotation({ text: 'aa target bb ---------- aa target bb' }, { start: 40, quote: 'target', prefix: 'aa ', suffix: ' bb' }), { start: 27, end: 33 })
+
+const geometryIndex = {
+  text: 'abcdefghij',
+  entries: [{ node: 'n1', start: 0, end: 5, text: 'abcde' }, { node: 'n2', start: 5, end: 10, text: 'fghij' }],
+  byNode: new Map(),
+}
+const geometryRange = {
+  startContainer: { nodeType: 1 }, endContainer: { nodeType: 1 }, startOffset: 0, endOffset: 2, collapsed: false,
+  comparePoint: node => (node === 'n1' ? -1 : 0),
+  intersectsNode: node => node === 'n2',
+}
+const geometryAnchor = selectionToAnchor(geometryIndex, geometryRange)
+assert.equal(geometryAnchor.start, 5)
+assert.equal(geometryAnchor.end, 10)
+assert.equal(geometryAnchor.quote, 'fghij')
+assert.equal(geometryAnchor.prefix, 'abcde')
+assert.equal(selectionToAnchor(geometryIndex, { ...geometryRange, collapsed: true }), null)
+assert.equal(selectionToAnchor(geometryIndex, { ...geometryRange, comparePoint: null, intersectsNode: () => false }), null)
+assert.equal(selectionToAnchor(geometryIndex, { ...geometryRange, comparePoint: null }).quote, 'fghij', 'linear fallback still handles element boundaries')
+assert.equal(selectionToAnchor(geometryIndex, { ...geometryRange, comparePoint: () => 1, intersectsNode: () => false }), null)
+
+const tallRects = Array.from({ length: 300 }, (_, index) => ({
+  left: 10, top: index * 28, right: 90, bottom: index * 28 + 20, width: 80, height: 20,
+}))
+const tallMerged = mergeClientRects(tallRects)
+assert.equal(tallMerged.length, 300)
+assert.equal(tallMerged[0].top, 0)
+assert.equal(tallMerged[299].top, 299 * 28)
+for (let index = 1; index < tallMerged.length; index += 1) assert.ok(tallMerged[index - 1].top <= tallMerged[index].top)
 
 // ── Annotation persistence and export ──────────────────────────────────
 const annotation = { id: 'a1', start: 0, end: 4, quote: 'abc', prefix: '', suffix: '', heading: 'H', color: 'green', note: 'note', createdAt: 1, updatedAt: 2 }
@@ -244,6 +323,18 @@ class TestElement {
     return { contains: name => owner.classNames().includes(name) }
   }
   classNames() { return String(this.attributesMap.get('class') ?? '').split(/\s+/).filter(Boolean) }
+  getElementsByClassName(name) {
+    const found = []
+    const visit = node => {
+      for (const child of node.childNodes ?? []) {
+        if (child.nodeType !== 1) continue
+        if (child.classList.contains(name)) found.push(child)
+        visit(child)
+      }
+    }
+    visit(this)
+    return found
+  }
   getAttribute(name) { return this.attributesMap.has(name) ? this.attributesMap.get(name) : null }
   getAttributeNames() { return [...this.attributesMap.keys()] }
   removeAttribute(name) { this.attributesMap.delete(name) }
@@ -386,6 +477,53 @@ assert.equal(findHeadingPlainTextForRange(rootNode, { startContainer: introNode.
 assert.equal(findHeadingPlainTextForRange(rootNode, { startContainer: emptyHeading.childNodes[0].childNodes[0] }), 'Intro')
 assert.equal(findHeadingPlainTextForRange(rootNode, { startContainer: inlineHeading.childNodes[1].childNodes[1].childNodes[0].childNodes[0] }), '能量方程 $E = mc^2$ 守恒')
 assert.equal(findHeadingPlainTextForRange(rootNode, { startContainer: afterParagraph.childNodes[0] }), '$$x^2 + y^2 = z^2$$')
+const cachedModels = collectHeadingModels(rootNode, models)
+assert.equal(cachedModels, models, 'unchanged headings reuse the previous model array')
+assert.equal(cachedModels[1], models[1], 'unchanged heading keeps its model identity')
+assert.equal(findHeadingPlainTextForRange(rootNode, { startContainer: inlineHeading.childNodes[1].childNodes[1].childNodes[0].childNodes[0] }, models), '能量方程 $E = mc^2$ 守恒')
+assert.equal(findHeadingPlainTextForRange(rootNode, { startContainer: afterParagraph.childNodes[0] }, models), '$$x^2 + y^2 = z^2$$')
+assert.equal(findHeadingPlainTextForRange(rootNode, { startContainer: beforeParagraph.childNodes[0] }, models), '')
+
+let headingClones = 0
+const cachedMath = katexFixture('a^2')
+const originalMathClone = cachedMath.cloneNode
+cachedMath.cloneNode = function cloneMath(deep) { headingClones += 1; return originalMathClone.call(this, deep) }
+const cachedHeading = element('h2', {}, textNode('Cache '), cachedMath)
+const cachedRoot = element('div', {}, cachedHeading)
+const firstCached = collectHeadingModels(cachedRoot)
+assert.equal(firstCached[0].text, 'Cache $a^2$')
+assert.equal(headingClones, 1)
+assert.equal(collectHeadingModels(cachedRoot, firstCached), firstCached)
+assert.equal(headingClones, 1, 'unchanged KaTeX heading is not cloned again')
+cachedHeading.appendChild(textNode('!'))
+const changedCached = collectHeadingModels(cachedRoot, firstCached)
+assert.notEqual(changedCached, firstCached)
+assert.equal(changedCached[0].text, 'Cache $a^2$!')
+assert.equal(headingClones, 2, 'changed heading re-extracts and re-clones its math')
+const lazyModels = collectHeadingModels(rootNode, null, { lazyMathHtml: true })
+assert.equal(lazyModels[1].text, '能量方程 $E = mc^2$ 守恒')
+assert.equal(lazyModels[1].segments[1].html, '', 'lazy heading models defer KaTeX cloning')
+assert.equal(lazyModels[1].segments[1].mathEl, inlineHeading.childNodes[1])
+const lazyHtml = headingMathHtml(lazyModels[1].segments[1])
+assert.match(lazyHtml, /class="katex"/)
+assert.doesNotMatch(lazyHtml, /katex-mathml|<annotation|<math|<mrow|<mi|\sid=|\sonclick=/)
+assert.equal(lazyModels[1].segments[1].html, lazyHtml, 'hydrated math HTML is cached on the segment')
+assert.equal(headingMathHtml(lazyModels[1].segments[1]), lazyHtml)
+assert.equal(headingMathHtml(lazyModels[0].segments[0]), '')
+// Streaming leaves TeX literal; settle typesets it while the plain text label stays identical.
+const streamingHeading = element('h2', {}, textNode('$E=mc^2$'))
+const streamingRoot = element('div', {}, streamingHeading)
+const streamingBefore = collectHeadingModels(streamingRoot, null, { lazyMathHtml: true })
+assert.deepEqual(streamingBefore[0].segments.map(segment => segment.type), ['text'])
+streamingHeading.removeChild(streamingHeading.childNodes[0])
+streamingHeading.appendChild(katexFixture('E=mc^2'))
+const streamingAfter = collectHeadingModels(streamingRoot, streamingBefore, { lazyMathHtml: true })
+assert.notEqual(streamingAfter, streamingBefore, 'settled KaTeX swaps in a fresh heading model')
+assert.notEqual(streamingAfter[0], streamingBefore[0])
+assert.deepEqual(streamingAfter[0].segments.map(segment => segment.type), ['math'])
+assert.equal(streamingAfter[0].text, '$E=mc^2$')
+assert.equal(streamingAfter[0].segments[0].html, '')
+assert.match(headingMathHtml(streamingAfter[0].segments[0]), /class="katex"/)
 
 // ── Outline wiring uses structured heading content ────────────────────
 const uiSource = read('src/client/ui.jsx')
@@ -393,12 +531,20 @@ assert.match(uiSource, /<HeadingContent heading=\{heading\}/)
 assert.match(uiSource, /aria-label=\{heading\.text\}/)
 assert.doesNotMatch(uiSource, /bmr-outline-text">\{heading\.text\}/)
 const readerSource = read('src/client/reader.jsx')
-assert.match(readerSource, /collectHeadingModels\(root\)/)
-assert.match(readerSource, /findHeadingPlainTextForRange\(markdown, range\)/)
+assert.match(readerSource, /collectHeadingModels\(root, previous, \{ lazyMathHtml: true \}\)/)
+assert.match(readerSource, /findHeadingPlainTextForRange\(markdown, range, headingsRef\.current\)/)
+assert.match(readerSource, /export const BetterMarkdownReader = memo\(BetterMarkdownReaderView, readerPropsEqual\)/)
+assert.match(readerSource, /READER_PROP_KEYS = \['content', 'resourceAddress', 't', 'useResource', 'useInput', 'inputActions', 'useSession'\]/)
 assert.match(readerSource, /<HeadingContent heading=\{currentHeading\} srOnly \/>/)
 const styleSource = read('src/client/styles.css')
 assert.match(styleSource, /\.bmr-heading-math \{ display: inline-block;/)
 assert.match(styleSource, /\.bmr-outline-text \{[^}]*-webkit-line-clamp: 2/)
+assert.match(uiSource, /const OutlineItem = memo\(function OutlineItem/)
+assert.match(uiSource, /export const OutlinePanel = memo\(function OutlinePanel/)
+assert.match(uiSource, /export const NotesPanel = memo\(function NotesPanel/)
+const headingViewSource = read('src/client/heading-view.jsx')
+assert.match(headingViewSource, /export const HeadingContent = memo\(function HeadingContent/)
+assert.match(headingViewSource, /headingMathHtml\(segment\)/)
 
 // ── Scroll HUD cache and hot-path guards ───────────────────────────────
 assert.equal(scrollProgress(0, 1000, 200), 0)
@@ -422,12 +568,48 @@ assert.deepEqual(offsetsFromRects([{ top: 200 }, { top: 500 }], 50, 40), [190, 4
 
 assert.match(readerSource, /const getTextIndex = useCallback\(\(\) => \{/)
 assert.equal((readerSource.match(/buildTextIndex\(/g) ?? []).length, 1, 'one cached text-index builder in reader hot paths')
-assert.match(readerSource, /if \(!article \|\| !markdown \|\| annotationsRef\.current\.length === 0\)/)
+assert.match(readerSource, /if \(!articleRef\.current \|\| !markdownRef\.current \|\| annotationsRef\.current\.length === 0\)/)
 assert.match(readerSource, /findActiveHeading\(offsets, scroller\.scrollTop, 74\)/)
 assert.match(readerSource, /progressFillRef\.current\.style\.transform/)
 assert.doesNotMatch(readerSource, /setProgress\(/, 'scroll progress no longer causes a React render')
 assert.match(readerSource, /highlightKey.*\[annotations\]/)
 assert.match(readerSource, /if \(selectionRef\.current !== null\) setSelection\(null\)/)
+assert.match(readerSource, /if \(selectionRef\.current === null\) return/, 'selectionchange is ignored when no selection toolbar is open')
+assert.match(readerSource, /applyActiveHeading/)
+assert.match(readerSource, /SCROLL_IDLE_COMMIT_MS = 140/, 'active-heading label commits only after scroll settles')
+assert.match(readerSource, /applyActiveHeading = useCallback\(next => \{[\s\S]*?scrollActiveRef\.current\) \{[\s\S]*?pendingHeadingIdRef\.current =/, 'heading changes stay in a ref during active scrolling')
+assert.doesNotMatch(readerSource, /addEventListener\('scrollend'/, 'scrollend is per-step in Chromium; only the trailing idle timer commits')
+assert.match(readerSource, /window\.clearTimeout\(scrollIdleTimerRef\.current\)\s+scrollIdleTimerRef\.current = window\.setTimeout\(finishScroll, SCROLL_IDLE_COMMIT_MS\)/, 'every scroll event resets the trailing idle commit')
+assert.match(readerSource, /commitHeading\(heading\.id\)/, 'outline jumps commit their target heading immediately')
+assert.match(readerSource, /scrollLastAtRef\.current = typeof performance !== 'undefined' \? performance\.now\(\) : Date\.now\(\)/, 'scroll events timestamp the idle window')
+assert.match(readerSource, /now - scrollLastAtRef\.current < SCROLL_IDLE_COMMIT_MS/, 'a scroll flag without a live timer cannot defer commits forever')
+assert.match(readerSource, /const finishScroll = \(\) => \{[\s\S]{0,500}?scrollActiveRef\.current = false[\s\S]{0,500}?recomputeScrollState\(\)/, 'idle settle re-reads the final scroll position')
+assert.doesNotMatch(readerSource, /setCurrentHeadingId\(previous/, 'active heading checks identity through a ref before setting state')
+assert.match(readerSource, /progressPercentRef\.current !== percent/, 'aria-valuenow only changes on a new whole percent')
+assert.doesNotMatch(readerSource, /geometryRefreshRef/)
+assert.match(readerSource, /const stats = statsState\.source === bodyText \? statsState\.value : EMPTY_STATS/)
+assert.match(readerSource, /const value = countReadingStats\(bodyText\)/)
+assert.match(readerSource, /if \(!contentRapidRef\.current \|\| bodyText\.trim\(\) === ''\) return undefined/, 'rapid content bursts rescan stats only after a pause')
+assert.match(readerSource, /STATS_STREAMING_DELAY_MS\)/, 'streaming stats use a trailing delay')
+assert.match(readerSource, /if \(contentRapidRef\.current\) scheduleHeadingCollection\(false\)/)
+assert.match(readerSource, /if \(!rapid\) \{\s+window\.clearTimeout\(burstSettleTimerRef\.current\)\s+burstSettleTimerRef\.current = 0\s+flushHeadings\(\)/, 'settled revisions collect headings and stats before paint')
+assert.match(readerSource, /burstSettleTimerRef\.current = window\.setTimeout\(\(\) => \{/, 'a quiet burst ends with one full heading-offset measure')
+assert.match(readerSource, /if \(streamingRef\.current \|\| contentRapidRef\.current\) \{/, 'heading reuse/offset invalidation treats rapid bursts like streaming')
+assert.match(readerSource, /CONTENT_BURST_WINDOW_MS = 500/)
+assert.match(readerSource, /useLayoutEffect\(\(\) => \{\s+setOverlay\(null\)/)
+assert.match(readerSource, /if \(next === previous\) return/)
+assert.match(readerSource, /if \(annotationsRef\.current\.length === 0\) return undefined/, 'zero annotations skip text-index and CSS highlight work')
+assert.match(readerSource, /statsPending && annotations\.length === 0/, 'docmeta reserves its row while stats are computed')
+assert.match(readerSource, /if \(headingTimerRef\.current\) flushHeadings\(\)/, 'selection flushes pending heading work')
+assert.match(readerSource, /scheduleDerivedRefresh\(contentRapidRef\.current \? 'stream' : 'immediate'\)/)
+assert.match(readerSource, /scheduleDerivedRefresh\(rapid \? 'stream' : 'settle'\)/)
+assert.match(readerSource, /setTextEpoch\(epoch => epoch \+ 1\)/)
+assert.match(readerSource, /headingOffsetElementsRef/)
+assert.equal((readerSource.match(/state => state\.draft/g) ?? []).length, 1, 'draft subscription lives only in the Ask panel')
+assert.doesNotMatch(readerSource, /composerStateRef|const attachmentCount = typeof useInput/)
+assert.match(readerSource, /function AskPanelLive/)
+assert.match(readerSource, /annotationsDirtyRef\.current = true/)
+assert.match(readerSource, /if \(annotationState\.key !== docKey \|\| !annotationsDirtyRef\.current\) return/)
 assert.doesNotMatch(styleSource, /(?:^|[;{])\s*(?:-webkit-)?backdrop-filter\s*:/m, 'sticky toolbar must stay opaque for smooth scrolling')
 assert.match(styleSource, /\.bmr-progress-fill \{[^}]*transform: scaleX\(0\)/)
 // ── Built bundles ──────────────────────────────────────────────────────
@@ -452,6 +634,15 @@ assert.doesNotMatch(client, /backdrop-filter\s*:\s*blur/, 'built stylesheet has 
 assert.match(client, /scrollProgress/)
 assert.match(client, /findActiveHeading/)
 assert.match(client, /progressFillRef/)
+assert.match(client, /scheduleDerivedRefresh/)
+assert.match(client, /AskPanelLive/)
+assert.match(client, /headingOffsetElementsRef/)
+assert.match(client, /readerPropsEqual/)
+assert.match(client, /burstSettleTimerRef/)
+assert.match(client, /contentRapidRef/)
+assert.match(client, /headingMathHtml/)
+assert.match(client, /scrollActiveRef/)
+assert.match(client, /pendingHeadingIdRef/)
 const imported = await import(`${pathToFileURL(path.join(root, 'lib/index.js')).href}?t=${Date.now()}`)
 assert.equal(typeof imported.apply, 'function')
 assert.equal(imported.name, 'better-markdown-reading')

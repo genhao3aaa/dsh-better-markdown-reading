@@ -1,5 +1,5 @@
 /** The enhanced Markdown document reader: typography, outline, annotations and Ask Agent. */
-import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { MarkdownText } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import {
   FONT_SIZE, HIGHLIGHT_COLORS, HIGHLIGHT_FILLS, MAX_ANNOTATIONS, MAX_QUOTE_LENGTH, MAX_SEARCH_MATCHES,
@@ -30,6 +30,15 @@ const cx = (...parts) => parts.filter(Boolean).join(' ')
 const cssHighlightsSupported = typeof CSS !== 'undefined' && Boolean(CSS.highlights)
   && typeof Highlight === 'function'
 
+/** Coalescing intervals for work that is invisible in the middle of a stream or scroll burst. */
+const STREAMING_REFRESH_MS = 200
+const DOM_SETTLE_MS = 120
+const STATS_STREAMING_DELAY_MS = 320
+const CONTENT_BURST_WINDOW_MS = 500
+const SCROLL_IDLE_COMMIT_MS = 140
+const EXCLUDED_MUTATION_SELECTOR = '.katex-mathml, [data-text-interaction-exclude], button, svg, script, style, noscript, template, [hidden]'
+const EMPTY_STATS = Object.freeze({ units: 0, minutes: 0, cjk: 0, words: 0 })
+
 function makeHighlight(ranges, priority) {
   const highlight = new Highlight(...ranges)
   try { highlight.priority = priority } catch { /* Priority is an optional refinement. */ }
@@ -59,10 +68,36 @@ function sameGeometry(previous, next) {
 }
 
 /**
+ * Subscribe to the composer's draft/attachments only while the Ask panel is
+ * mounted. Typing in the chat composer must not re-render a long reading pane.
+ */
+function AskPanelWithInput({ useInput, ...props }) {
+  const draft = useInput(state => state.draft)
+  const attachmentCount = useInput(state => state.attachmentIds?.length ?? 0)
+  return <AskPanel {...props} draft={draft} hasAttachments={attachmentCount > 0} />
+}
+function AskPanelLive(props) {
+  if (typeof props.useInput === 'function') return <AskPanelWithInput {...props} />
+  return <AskPanel {...props} draft="" hasAttachments={false} />
+}
+
+const READER_PROP_KEYS = ['content', 'resourceAddress', 't', 'useResource', 'useInput', 'inputActions', 'useSession']
+// The preview host saves scrollTop into its store on every scroll event, which
+// re-renders the slot subtree ~60-90 times/s. Compare only the inputs the reader
+// actually consumes so those unrelated parent renders skip the whole reader
+// tree; the plugin's own passive scroll path still updates the HUD by refs.
+function readerPropsEqual(previous, next) {
+  for (const key of READER_PROP_KEYS) {
+    if (!Object.is(previous[key], next[key])) return false
+  }
+  return true
+}
+
+/**
  * Markdown document body registered into `sidebar.right.tab.document`.
  * Uses the host's GFM + TeX renderer and layers reader controls around it.
  */
-export function BetterMarkdownReader(props) {
+function BetterMarkdownReaderView(props) {
   const { content, resourceAddress, t, useResource, useInput, inputActions, useSession } = props
   const resource = typeof useResource === 'function' ? useResource(resourceAddress) : undefined
   const absolutePath = resource?.value?.absolutePath
@@ -92,6 +127,10 @@ export function BetterMarkdownReader(props) {
   useEffect(() => () => {
     window.clearTimeout(toastTimer.current)
     window.clearTimeout(jumpTimer.current)
+    window.clearTimeout(headingTimerRef.current)
+    window.clearTimeout(derivedTimerRef.current)
+    window.clearTimeout(burstSettleTimerRef.current)
+    if (derivedRafRef.current) window.cancelAnimationFrame(derivedRafRef.current)
   }, [])
 
   const updateSettings = useCallback(patch => {
@@ -111,8 +150,6 @@ export function BetterMarkdownReader(props) {
   const palette = useMemo(() => paletteFor(settings), [settings.theme, settings.customBg])
   const cssVars = useMemo(() => buildCssVars(palette, settings), [palette, settings])
 
-  const draft = typeof useInput === 'function' ? useInput(state => state.draft) : ''
-  const attachmentCount = typeof useInput === 'function' ? useInput(state => state.attachmentIds?.length ?? 0) : 0
   const inputPlain = typeof useInput === 'function'
     ? useInput(state => state.phase === undefined || state.phase === 'plain')
     : true
@@ -124,8 +161,6 @@ export function BetterMarkdownReader(props) {
     && typeof inputActions.captureInsertion === 'function'
     && typeof inputActions.submit === 'function'
   const canAsk = sessionWritable && inputActionsReady && inputPlain
-  const composerStateRef = useRef({ draft, attachmentCount })
-  composerStateRef.current = { draft, attachmentCount }
   const inputActionsRef = useRef(inputActions)
   inputActionsRef.current = inputActions
 
@@ -138,16 +173,42 @@ export function BetterMarkdownReader(props) {
   const previousDocRef = useRef({ key: docKey, address: resourceAddress })
   const progressRef = useRef(null)
   const progressFillRef = useRef(null)
+  const progressRatioRef = useRef(0)
+  const progressPercentRef = useRef(0)
   const textIndexRef = useRef(null)
+  const bodyTextRef = useRef('')
+  const streamingRef = useRef(false)
+  const renderedTextRef = useRef('')
+  const searchOpenRef = useRef(false)
   const headingOffsetsRef = useRef(null)
+  const headingOffsetElementsRef = useRef(null)
   const headingScrollerRef = useRef(null)
   const headingLayoutDirtyRef = useRef(true)
-  const geometryRefreshRef = useRef(null)
+  const headingTimerRef = useRef(0)
+  const headingLastRunRef = useRef(0)
+  const derivedRafRef = useRef(0)
+  const derivedTimerRef = useRef(0)
+  const derivedLastRunRef = useRef(0)
+  const observedWidthsRef = useRef({})
+  const currentHeadingIdRef = useRef(null)
+  const pendingHeadingIdRef = useRef(undefined)
+  const scrollActiveRef = useRef(false)
+  const scrollLastAtRef = useRef(0)
+  const scrollIdleTimerRef = useRef(0)
+  const layoutRefreshRef = useRef(null)
+  const burstSettleTimerRef = useRef(0)
+  const contentRapidRef = useRef(false)
+  const layoutReadyRef = useRef(false)
+  const statsLayoutReadyRef = useRef(false)
+  const lastBodyTextRef = useRef('')
+  const lastBodyDocRef = useRef('')
+  const lastBodyChangeAtRef = useRef(0)
 
   const [annotationState, setAnnotationState] = useState(() => ({ key: docKey, list: loadAnnotations(docKey) }))
   const annotations = annotationState.key === docKey ? annotationState.list : []
   const annotationsRef = useRef(annotations)
   annotationsRef.current = annotations
+  const annotationsDirtyRef = useRef(false)
 
   const [geometry, setGeometry] = useState({})
   const geometryRef = useRef({})
@@ -155,12 +216,15 @@ export function BetterMarkdownReader(props) {
   const selectionRef = useRef(selection)
   selectionRef.current = selection
   const [overlay, setOverlay] = useState(null)
+  const searchOpen = overlay?.type === 'search'
   const [headings, setHeadings] = useState([])
   const headingsRef = useRef([])
   headingsRef.current = headings
   const [currentHeadingId, setCurrentHeadingId] = useState(null)
   const [annotationSaveState, setAnnotationSaveState] = useState('saved')
   const [renderedText, setRenderedText] = useState('')
+  const [textEpoch, setTextEpoch] = useState(0)
+  const [statsState, setStatsState] = useState({ source: '', value: EMPTY_STATS })
   const [searchQuery, setSearchQuery] = useState('')
   const [searchIndex, setSearchIndex] = useState(0)
 
@@ -170,40 +234,71 @@ export function BetterMarkdownReader(props) {
     const previous = previousDocRef.current
     previousDocRef.current = { key: docKey, address: resourceAddress }
     if (previous.key === docKey) return
-    setAnnotationState(current => {
-      if (current.key === docKey) return current
-      const loaded = loadAnnotations(docKey)
-      const resolved = resolveAnnotationMigration({
-        previousKey: previous.key, previousResourceAddress: previous.address,
-        nextKey: docKey, nextResourceAddress: resourceAddress,
-        currentList: current.list, loadedList: loaded,
-      })
-      return { key: docKey, list: resolved.list }
+    const loaded = loadAnnotations(docKey)
+    const resolved = resolveAnnotationMigration({
+      previousKey: previous.key, previousResourceAddress: previous.address,
+      nextKey: docKey, nextResourceAddress: resourceAddress,
+      currentList: annotationsRef.current, loadedList: loaded,
     })
+    annotationsDirtyRef.current = resolved.migrated
+    setAnnotationSaveState('saved')
+    setAnnotationState(current => (current.key === docKey ? current : { key: docKey, list: resolved.list }))
   }, [docKey, resourceAddress])
 
   useEffect(() => {
-    if (annotationState.key !== docKey) return
+    if (annotationState.key !== docKey || !annotationsDirtyRef.current) return
     const saved = saveAnnotations(docKey, annotationState.list)
+    annotationsDirtyRef.current = false
     setAnnotationSaveState(saved ? 'saved' : 'failed')
   }, [annotationState, docKey])
 
-  useEffect(() => {
+  // Reset per-document state before the heading/derived layout effects of the
+  // new document run, so a document switch never paints stale headings, offsets
+  // or highlights, and a synchronous first heading pass isn't wiped afterwards.
+  useLayoutEffect(() => {
     setOverlay(null)
     setSelection(null)
     setCurrentHeadingId(null)
+    currentHeadingIdRef.current = null
     setSearchQuery('')
     setSearchIndex(0)
     setRenderedText('')
+    renderedTextRef.current = ''
+    searchOpenRef.current = false
+    textIndexRef.current = null
+    geometryRef.current = {}
+    setGeometry(previous => (Object.keys(previous).length === 0 ? previous : {}))
+    headingsRef.current = []
+    setHeadings(previous => (previous.length === 0 ? previous : []))
     headingOffsetsRef.current = null
+    headingOffsetElementsRef.current = null
     headingScrollerRef.current = null
     headingLayoutDirtyRef.current = true
+    observedWidthsRef.current = {}
+    window.clearTimeout(headingTimerRef.current)
+    headingTimerRef.current = 0
+    window.clearTimeout(derivedTimerRef.current)
+    derivedTimerRef.current = 0
+    window.clearTimeout(burstSettleTimerRef.current)
+    burstSettleTimerRef.current = 0
+    window.clearTimeout(scrollIdleTimerRef.current)
+    scrollIdleTimerRef.current = 0
+    scrollActiveRef.current = false
+    scrollLastAtRef.current = 0
+    pendingHeadingIdRef.current = undefined
+    if (derivedRafRef.current) window.cancelAnimationFrame(derivedRafRef.current)
+    derivedRafRef.current = 0
+    progressRatioRef.current = 0
+    progressPercentRef.current = 0
+    layoutReadyRef.current = false
+    statsLayoutReadyRef.current = false
     if (progressFillRef.current) progressFillRef.current.style.transform = 'scaleX(0)'
     progressRef.current?.setAttribute('aria-valuenow', '0')
     window.clearTimeout(jumpTimer.current)
   }, [resourceAddress])
 
   const commitAnnotations = useCallback(updater => {
+    annotationsDirtyRef.current = true
     setAnnotationState(previous => {
       if (previous.key !== docKey) return previous
       const list = typeof updater === 'function' ? updater(previous.list) : updater
@@ -243,7 +338,12 @@ export function BetterMarkdownReader(props) {
   const split = useMemo(() => splitFrontmatter(text), [text])
   const frontmatterRows = useMemo(() => (split ? parseFrontmatterRows(split.source) : []), [split])
   const bodyText = split ? split.body : text
-  const stats = useMemo(() => countReadingStats(bodyText), [bodyText])
+  const settledBodyText = streaming ? null : bodyText
+  bodyTextRef.current = bodyText
+  streamingRef.current = streaming
+  const stats = statsState.source === bodyText ? statsState.value : EMPTY_STATS
+  const statsPending = statsState.source !== bodyText && bodyText.trim() !== ''
+  const showDocMeta = stats.units > 0 || annotations.length > 0 || statsPending
   const pathImages = useMemo(() => ({
     resolve: value => markdownImageUrl(document.baseURI, absolutePath, value),
   }), [absolutePath])
@@ -255,6 +355,25 @@ export function BetterMarkdownReader(props) {
     footnotes: t('md.footnotes'),
   }), [t])
 
+  // A settled revision computes stats in the layout pass below (with the
+  // heading collection), so the docmeta row is filled before first paint. Rapid
+  // content bursts rescan only after they pause, so chunks do not multiply
+  // full-document work.
+  useEffect(() => {
+    if (!contentRapidRef.current || bodyText.trim() === '') return undefined
+    const timer = window.setTimeout(() => {
+      const value = countReadingStats(bodyText)
+      setStatsState(previous => (
+        previous.source === bodyText && previous.value.units === value.units
+          && previous.value.minutes === value.minutes && previous.value.cjk === value.cjk
+          && previous.value.words === value.words
+          ? previous
+          : { source: bodyText, value }
+      ))
+    }, STATS_STREAMING_DELAY_MS)
+    return () => window.clearTimeout(timer)
+  }, [bodyText, streaming])
+
   // One canonical text index per content revision. Selection, find, highlight
   // and annotation geometry all share it until a relevant DOM mutation clears
   // the cache; the old pipeline re-walked the full article for each caller.
@@ -262,90 +381,415 @@ export function BetterMarkdownReader(props) {
     const root = markdownRef.current
     if (!root) return null
     const cached = textIndexRef.current
-    if (cached && cached.root === root && cached.text === bodyText) return cached.index
+    const text = bodyTextRef.current
+    if (cached && cached.root === root && cached.text === text) return cached.index
     const index = buildTextIndex(root)
-    textIndexRef.current = { root, text: bodyText, index }
+    textIndexRef.current = { root, text, index }
     return index
-  }, [bodyText])
+  }, [])
+
+  const commitHeading = useCallback(next => {
+    window.clearTimeout(scrollIdleTimerRef.current)
+    scrollIdleTimerRef.current = 0
+    pendingHeadingIdRef.current = undefined
+    if (currentHeadingIdRef.current === next) return
+    currentHeadingIdRef.current = next
+    setCurrentHeadingId(next)
+  }, [])
+
+  const applyActiveHeading = useCallback(next => {
+    // A changed toolbar title is cheap DOM text, but while the sticky toolbar
+    // is inside the scrolling preview, Chromium lays out the whole reader for
+    // each visible label change (21 heading changes → 21 full layouts during a
+    // fast scroll). Keep the heading ref pending while scrolling and commit it
+    // once the scroll settles; title/aria/outline update with the same commit.
+    if (scrollActiveRef.current) {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      // The boolean can outlive its timer when another action (outline jump)
+      // clears the timer without clearing the flag. Time is the source of truth:
+      // after the idle window a pending change may always commit.
+      if (now - scrollLastAtRef.current < SCROLL_IDLE_COMMIT_MS) {
+        pendingHeadingIdRef.current = next === currentHeadingIdRef.current ? undefined : next
+        return
+      }
+    }
+    commitHeading(next)
+  }, [commitHeading])
 
   const recomputeScrollState = useCallback(() => {
     const scroller = scrollerRef.current
     if (!scroller) return
     const ratio = scrollProgress(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight)
-    if (progressFillRef.current) progressFillRef.current.style.transform = `scaleX(${ratio})`
-    progressRef.current?.setAttribute('aria-valuenow', String(progressPercent(ratio)))
+    if (progressFillRef.current && progressRatioRef.current !== ratio) {
+      progressRatioRef.current = ratio
+      progressFillRef.current.style.transform = `scaleX(${ratio})`
+    }
+    const percent = progressPercent(ratio)
+    if (progressRef.current && progressPercentRef.current !== percent) {
+      progressPercentRef.current = percent
+      progressRef.current.setAttribute('aria-valuenow', String(percent))
+    }
     const list = headingsRef.current
-    if (list.length === 0) { setCurrentHeadingId(null); return }
+    if (list.length === 0) { applyActiveHeading(null); return }
     let offsets = headingOffsetsRef.current
-    if (!offsets || offsets.length !== list.length || headingScrollerRef.current !== scroller || headingLayoutDirtyRef.current) {
+    let elements = headingOffsetElementsRef.current
+    let needsMeasure = true
+    if (offsets && elements && !headingLayoutDirtyRef.current && headingScrollerRef.current === scroller) {
+      const prefix = Math.min(elements.length, list.length)
+      let samePrefix = true
+      for (let index = 0; index < prefix; index += 1) {
+        if (elements[index] !== list[index].el) { samePrefix = false; break }
+      }
+      if (samePrefix && elements.length === list.length) {
+        needsMeasure = false
+      } else if (samePrefix && elements.length < list.length) {
+        // Streaming appends headings after frozen content: only the new
+        // headings need a layout read; earlier offsets stay valid.
+        const measured = elements.length
+        const nextOffsets = offsets.slice()
+        const nextElements = elements.slice()
+        const scrollerRect = scroller.getBoundingClientRect()
+        for (let index = measured; index < list.length; index += 1) {
+          const headingRect = list[index].el.getBoundingClientRect()
+          nextOffsets.push(headingRect.top - scrollerRect.top + scroller.scrollTop)
+          nextElements.push(list[index].el)
+        }
+        offsets = nextOffsets
+        elements = nextElements
+        headingOffsetsRef.current = offsets
+        headingOffsetElementsRef.current = elements
+        headingScrollerRef.current = scroller
+        headingLayoutDirtyRef.current = false
+        needsMeasure = false
+      }
+    }
+    if (needsMeasure) {
       const scrollerRect = scroller.getBoundingClientRect()
-      offsets = offsetsFromRects(list.map(heading => heading.el.getBoundingClientRect()), scrollerRect.top, scroller.scrollTop)
+      const headingElements = list.map(heading => heading.el)
+      const headingRects = headingElements.map(element => element.getBoundingClientRect())
+      offsets = offsetsFromRects(headingRects, scrollerRect.top, scroller.scrollTop)
       headingOffsetsRef.current = offsets
+      headingOffsetElementsRef.current = headingElements
       headingScrollerRef.current = scroller
       headingLayoutDirtyRef.current = false
     }
     const found = findActiveHeading(offsets, scroller.scrollTop, 74)
-    const active = found < 0 ? list[0].id : list[found].id
-    setCurrentHeadingId(previous => (previous === active ? previous : active))
+    applyActiveHeading(found < 0 ? list[0].id : list[found].id)
+  }, [applyActiveHeading])
+
+  // Collecting headings walks the rendered DOM and clones KaTeX markup for the
+  // outline. Do it after paint and at most once per stream window; unchanged
+  // headings reuse both their extracted segments and their previous models.
+  const flushHeadings = useCallback(() => {
+    window.clearTimeout(headingTimerRef.current)
+    headingTimerRef.current = 0
+    headingLastRunRef.current = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const root = markdownRef.current
+    if (!root) return
+    const previous = headingsRef.current
+    const next = collectHeadingModels(root, previous, { lazyMathHtml: true })
+    if (next === previous) return
+    if (streamingRef.current || contentRapidRef.current) {
+      // Existing offsets assume earlier headings did not move. If a heading
+      // before the last one changed (or headings disappeared), re-measure all;
+      // otherwise only new appended headings need layout reads.
+      const shared = Math.min(previous.length, next.length)
+      for (let index = 0; index < shared; index += 1) {
+        if (previous[index] !== next[index] && index < next.length - 1) {
+          headingLayoutDirtyRef.current = true
+          break
+        }
+      }
+      if (previous.length > next.length) headingLayoutDirtyRef.current = true
+    }
+    headingsRef.current = next
+    setHeadings(next)
   }, [])
 
+  const scheduleHeadingCollection = useCallback(immediate => {
+    if (headingTimerRef.current) {
+      if (!immediate) return
+      window.clearTimeout(headingTimerRef.current)
+      headingTimerRef.current = 0
+    }
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const delay = immediate ? 0 : Math.max(0, STREAMING_REFRESH_MS - (now - headingLastRunRef.current))
+    headingTimerRef.current = window.setTimeout(flushHeadings, delay)
+  }, [flushHeadings])
+
+  // A content burst (streaming chunks, or rapid auto-refresh file appends whose
+  // pages are already at EOF) defers heading extraction to the throttled timer.
+  // A settled revision collects in the layout phase so headings are present in
+  // the first paint and a settle never leaves the outline one frame behind.
   useLayoutEffect(() => {
-    const root = markdownRef.current
-    if (!root) { headingsRef.current = []; setHeadings([]); textIndexRef.current = null; setRenderedText(''); return }
-    if (textIndexRef.current && textIndexRef.current.text !== bodyText) textIndexRef.current = null
-    const list = collectHeadingModels(root)
-    headingsRef.current = list
-    setHeadings(list)
-  }, [bodyText])
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const doc = resourceAddress ?? ''
+    const docChanged = lastBodyDocRef.current !== doc
+    const textChanged = lastBodyTextRef.current !== bodyText
+    const rapid = streaming || (!docChanged && textChanged && lastBodyChangeAtRef.current > 0
+      && now - lastBodyChangeAtRef.current < CONTENT_BURST_WINDOW_MS)
+    if (docChanged || textChanged) {
+      lastBodyDocRef.current = doc
+      lastBodyTextRef.current = bodyText
+      lastBodyChangeAtRef.current = now
+    }
+    contentRapidRef.current = rapid
+    if (!rapid) {
+      window.clearTimeout(burstSettleTimerRef.current)
+      burstSettleTimerRef.current = 0
+      flushHeadings()
+      if (bodyText.trim() === '') {
+        setStatsState(previous => (previous.source === bodyText ? previous : { source: bodyText, value: EMPTY_STATS }))
+      } else {
+        const value = countReadingStats(bodyText)
+        setStatsState(previous => (
+          previous.source === bodyText && previous.value.units === value.units
+            && previous.value.minutes === value.minutes && previous.value.cjk === value.cjk
+            && previous.value.words === value.words
+            ? previous
+            : { source: bodyText, value }
+        ))
+      }
+    } else {
+      // After a burst goes quiet, take one final full heading measurement (the
+      // throttled heading/search passes have already flushed by now) so a
+      // later layout change or active-section step sees settled offsets.
+      window.clearTimeout(burstSettleTimerRef.current)
+      burstSettleTimerRef.current = window.setTimeout(() => {
+        burstSettleTimerRef.current = 0
+        contentRapidRef.current = false
+        headingLayoutDirtyRef.current = true
+        recomputeScrollState()
+      }, CONTENT_BURST_WINDOW_MS)
+    }
+  }, [bodyText, streaming, resourceAddress, flushHeadings, recomputeScrollState])
+
+  useEffect(() => {
+    if (contentRapidRef.current) scheduleHeadingCollection(false)
+  }, [bodyText, streaming, resourceAddress, scheduleHeadingCollection])
 
   useEffect(() => {
     const root = rootRef.current
     if (!root) return undefined
     const scroller = root.closest('[data-textpreview-body]') ?? root
+    const markdown = markdownRef.current
     scrollerRef.current = scroller
     let raf = 0
     let disposed = false
+    let firstResize = true
     const run = () => { raf = 0; recomputeScrollState() }
     const schedule = () => { if (!raf) raf = window.requestAnimationFrame(run) }
+    const finishScroll = () => {
+      window.clearTimeout(scrollIdleTimerRef.current)
+      scrollIdleTimerRef.current = 0
+      if (!scrollActiveRef.current) return
+      scrollActiveRef.current = false
+      // Re-read the final scroll position instead of trusting the last rAF: on a
+      // busy frame the timer can fire before that frame ran. Cached offsets make
+      // this one binary search and (usually) no layout.
+      recomputeScrollState()
+    }
     const onScroll = () => {
       if (selectionRef.current !== null) setSelection(null)
+      // Chromium fires `scrollend` after individual wheel ticks and even after
+      // each programmatic scrollTop step, so it cannot mark the end of a fast
+      // scroll gesture. Reset a trailing idle timer on every scroll event and
+      // commit the pending heading only when scrolling has genuinely paused.
+      scrollLastAtRef.current = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      scrollActiveRef.current = true
+      window.clearTimeout(scrollIdleTimerRef.current)
+      scrollIdleTimerRef.current = window.setTimeout(finishScroll, SCROLL_IDLE_COMMIT_MS)
       schedule()
     }
-    const onLayoutChange = () => {
+    const invalidateLayout = () => {
       headingLayoutDirtyRef.current = true
+      layoutRefreshRef.current?.()
       schedule()
+    }
+    const onResize = entries => {
+      // While streaming, Markdown only grows downward: its height changes on
+      // every chunk, but existing heading offsets stay valid. Width changes
+      // reshape every line (and settled height changes may shift content), so
+      // only those plus appended headings invalidate the cached offsets.
+      let dirty = false
+      let sawKnownWidth = true
+      for (const entry of entries) {
+        const width = entry.contentRect?.width ?? 0
+        const key = entry.target === markdown ? 'markdown' : 'scroller'
+        const previousWidth = observedWidthsRef.current[key]
+        if (previousWidth === undefined) {
+          observedWidthsRef.current[key] = width
+          sawKnownWidth = false
+        } else if (Math.abs(previousWidth - width) > 0.5) {
+          observedWidthsRef.current[key] = width
+          dirty = true
+        }
+      }
+      // The first callback(s) after mount/doc switch only seed the width
+      // baselines; the initial scroll effect + layout heading pass already
+      // measured this revision. Later settled height changes can shift
+      // content, so they still invalidate; rapid streams are handled by their
+      // append-only paths.
+      if (!dirty && !firstResize && sawKnownWidth && !(streamingRef.current || contentRapidRef.current)) dirty = true
+      firstResize = false
+      if (dirty) {
+        headingLayoutDirtyRef.current = true
+        layoutRefreshRef.current?.()
+      }
+      schedule()
+    }
+    const onMediaLoad = event => {
+      if (event.target?.tagName === 'IMG') invalidateLayout()
     }
     scroller.addEventListener('scroll', onScroll, { passive: true })
-    window.addEventListener('resize', onLayoutChange)
-    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(onLayoutChange) : null
+    window.addEventListener('resize', invalidateLayout)
+    if (markdown) markdown.addEventListener('load', onMediaLoad, true)
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(onResize) : null
     observer?.observe(scroller)
-    if (markdownRef.current) observer?.observe(markdownRef.current)
-    if (document.fonts?.ready) document.fonts.ready.then(() => { if (!disposed) onLayoutChange() }).catch(() => {})
+    if (markdown) observer?.observe(markdown)
+    if (document.fonts?.ready && document.fonts.status !== 'loaded') {
+      document.fonts.ready.then(() => { if (!disposed) invalidateLayout() }).catch(() => {})
+    }
     recomputeScrollState()
     return () => {
       disposed = true
       scroller.removeEventListener('scroll', onScroll)
-      window.removeEventListener('resize', onLayoutChange)
+      window.removeEventListener('resize', invalidateLayout)
+      if (markdown) markdown.removeEventListener('load', onMediaLoad, true)
       observer?.disconnect()
       if (raf) window.cancelAnimationFrame(raf)
+      window.clearTimeout(scrollIdleTimerRef.current)
+      scrollIdleTimerRef.current = 0
+      scrollActiveRef.current = false
+      scrollLastAtRef.current = 0
+      pendingHeadingIdRef.current = undefined
     }
-  }, [recomputeScrollState, resourceAddress])
+  }, [recomputeScrollState, resourceAddress, commitHeading])
 
   useEffect(() => {
+    recomputeScrollState()
+  }, [headings, recomputeScrollState])
+
+  useEffect(() => {
+    if (!statsLayoutReadyRef.current) {
+      statsLayoutReadyRef.current = true
+      return
+    }
     headingLayoutDirtyRef.current = true
     recomputeScrollState()
-  }, [headings, bodyText, streaming, settings, recomputeScrollState])
+  }, [
+    stats.units, stats.minutes, annotations.length,
+    settings.fontSize, settings.lineHeight, settings.paragraphGap,
+    settings.fontFamily, settings.customFont, settings.contentWidth, recomputeScrollState,
+  ])
+
+  useEffect(() => {
+    // Rapid bursts only append content; the trailing burst timer, newly
+    // appended headings and the final settle handle their offsets instead of
+    // remeasuring every heading on every chunk.
+    if (contentRapidRef.current) { layoutReadyRef.current = true; return }
+    if (!layoutReadyRef.current) {
+      // First settled commit after mount/doc switch: the reset + heading/scroll
+      // layout effects already measured this state, so do not measure twice.
+      layoutReadyRef.current = true
+      return
+    }
+    headingLayoutDirtyRef.current = true
+    recomputeScrollState()
+  }, [settledBodyText, streaming, recomputeScrollState])
 
   const anchorKey = useMemo(() => annotations.map(annotation => (
     [annotation.id, annotation.start, annotation.end, annotation.quote, annotation.prefix, annotation.suffix].join('\u0001')
   )).join('\u0002'), [annotations])
 
-  const searchOpen = overlay?.type === 'search'
+  searchOpenRef.current = searchOpen
+  renderedTextRef.current = renderedText
+
+  const measureGeometry = useCallback(index => {
+    const article = articleRef.current
+    if (!article || !index) return
+    const base = article.getBoundingClientRect()
+    const next = {}
+    for (const annotation of annotationsRef.current) {
+      const span = resolveAnnotation(index, annotation)
+      if (!span) continue
+      const range = createRangeForOffsets(index, span.start, span.end)
+      if (!range) continue
+      const rects = mergeClientRects(range.getClientRects())
+      if (rects.length === 0) continue
+      next[annotation.id] = {
+        start: span.start, end: span.end,
+        rects: rects.map(rect => ({ x: rect.left - base.left, y: rect.top - base.top, w: rect.width, h: rect.height })),
+      }
+    }
+    geometryRef.current = next
+    setGeometry(previous => (sameGeometry(previous, next) ? previous : next))
+  }, [])
+
+  const runDerivedRefresh = useCallback(() => {
+    derivedRafRef.current = 0
+    window.clearTimeout(derivedTimerRef.current)
+    derivedTimerRef.current = 0
+    derivedLastRunRef.current = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const wantsGeometry = annotationsRef.current.length > 0
+    const wantsSearch = searchOpenRef.current
+    if (!wantsGeometry && !wantsSearch) return
+    const index = getTextIndex()
+    if (!index) return
+    if (wantsGeometry) measureGeometry(index)
+    if (wantsSearch && renderedTextRef.current !== index.text) {
+      renderedTextRef.current = index.text
+      setRenderedText(index.text)
+    }
+    // Range objects point at concrete text nodes. A rebuilt index has fresh
+    // nodes after Shiki/wrap/content mutations, so repaint CSS highlights even
+    // when match offsets and anchor rectangles are unchanged.
+    setTextEpoch(epoch => epoch + 1)
+  }, [getTextIndex, measureGeometry])
+
+  // Geometry and search share one coalesced refresh. Streaming refreshes at a
+  // bounded cadence instead of once per chunk; passive DOM work (Shiki) waits
+  // for a short settle window so scrolling does not trigger a full re-measure
+  // in the middle of a burst. Explicit edits and completed streams run next frame.
+  const scheduleDerivedRefresh = useCallback(mode => {
+    if (annotationsRef.current.length === 0 && !searchOpenRef.current) return
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const startFrame = () => {
+      if (!derivedRafRef.current) derivedRafRef.current = window.requestAnimationFrame(runDerivedRefresh)
+    }
+    if (mode === 'immediate') {
+      window.clearTimeout(derivedTimerRef.current)
+      derivedTimerRef.current = 0
+      startFrame()
+      return
+    }
+    if (derivedRafRef.current) return
+    if (mode === 'stream') {
+      if (derivedTimerRef.current) return
+      const delay = Math.max(0, STREAMING_REFRESH_MS - (now - derivedLastRunRef.current))
+      if (delay <= 0) { startFrame(); return }
+      derivedTimerRef.current = window.setTimeout(() => {
+        derivedTimerRef.current = 0
+        startFrame()
+      }, delay)
+      return
+    }
+    window.clearTimeout(derivedTimerRef.current)
+    derivedTimerRef.current = window.setTimeout(() => {
+      derivedTimerRef.current = 0
+      startFrame()
+    }, DOM_SETTLE_MS)
+  }, [runDerivedRefresh])
+  layoutRefreshRef.current = () => scheduleDerivedRefresh('immediate')
+
   useLayoutEffect(() => {
     if (!searchOpen) return
     const index = getTextIndex()
-    setRenderedText(index ? index.text : '')
-  }, [searchOpen, bodyText, getTextIndex])
+    if (!index) return
+    renderedTextRef.current = index.text
+    setRenderedText(index.text)
+  }, [searchOpen, getTextIndex])
+
   const rawSearchMatches = useMemo(() => (
     searchOpen ? findTextMatches(renderedText, searchQuery, MAX_SEARCH_MATCHES + 1) : []
   ), [searchOpen, renderedText, searchQuery])
@@ -369,68 +813,33 @@ export function BetterMarkdownReader(props) {
     ].join('\n')
   }, [palette.tone, highlightPrefix])
 
-  // Re-measure annotation rectangles after content, typography, or width changes.
-  // Without annotations there is nothing to measure: skip the index, observers
-  // and forced layout reads that used to run on every streaming chunk and on
-  // unrelated DOM mutations.
-  useLayoutEffect(() => {
-    const article = articleRef.current
-    const markdown = markdownRef.current
-    if (!article || !markdown || annotationsRef.current.length === 0) {
-      geometryRefreshRef.current = null
+  // Re-measure annotation rectangles after anchors, typography, width or
+  // content change. Without annotations there is nothing to measure.
+  useEffect(() => {
+    if (!articleRef.current || !markdownRef.current || annotationsRef.current.length === 0) {
       geometryRef.current = {}
       setGeometry(previous => (Object.keys(previous).length === 0 ? previous : {}))
-      return undefined
+      return
     }
-    let raf = 0
-    let disposed = false
-    const measure = () => {
-      raf = 0
-      if (disposed) return
-      const index = getTextIndex()
-      if (!index) return
-      const base = article.getBoundingClientRect()
-      const next = {}
-      for (const annotation of annotationsRef.current) {
-        const span = resolveAnnotation(index, annotation)
-        if (!span) continue
-        const range = createRangeForOffsets(index, span.start, span.end)
-        if (!range) continue
-        const rects = mergeClientRects(range.getClientRects())
-        if (rects.length === 0) continue
-        next[annotation.id] = {
-          start: span.start, end: span.end,
-          rects: rects.map(rect => ({ x: rect.left - base.left, y: rect.top - base.top, w: rect.width, h: rect.height })),
-        }
-      }
-      geometryRef.current = next
-      setGeometry(previous => (sameGeometry(previous, next) ? previous : next))
-    }
-    const schedule = () => { if (!raf) raf = window.requestAnimationFrame(measure) }
-    geometryRefreshRef.current = schedule
-    measure()
-    const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(schedule) : null
-    resizeObserver?.observe(article)
-    resizeObserver?.observe(markdown)
-    window.addEventListener('resize', schedule)
-    let cancelled = false
-    if (document.fonts?.ready) {
-      document.fonts.ready.then(() => { if (!cancelled) schedule() }).catch(() => {})
-    }
-    return () => {
-      disposed = true
-      cancelled = true
-      if (geometryRefreshRef.current === schedule) geometryRefreshRef.current = null
-      if (raf) window.cancelAnimationFrame(raf)
-      resizeObserver?.disconnect()
-      window.removeEventListener('resize', schedule)
-    }
-  }, [anchorKey, bodyText, settings.fontSize, settings.lineHeight, settings.paragraphGap, settings.fontFamily, settings.customFont, settings.contentWidth, absolutePath, getTextIndex])
+    scheduleDerivedRefresh('immediate')
+  }, [
+    anchorKey, settings.fontSize, settings.lineHeight, settings.paragraphGap, settings.fontFamily,
+    settings.customFont, settings.contentWidth, absolutePath, resourceAddress, scheduleDerivedRefresh,
+  ])
+
+  // Content and streaming updates drive search/geometry at the shared cadence.
+  // The layout effect above handles opening search synchronously; ordinary body
+  // changes go through the coalesced path.
+  useEffect(() => {
+    if (!markdownRef.current) return
+    if (annotationsRef.current.length === 0 && !searchOpenRef.current) return
+    scheduleDerivedRefresh(contentRapidRef.current ? 'stream' : 'immediate')
+  }, [bodyText, streaming, resourceAddress, scheduleDerivedRefresh])
 
   // DOM work inside code blocks (Shiki activation, wrap toggles) must not leave
   // a stale text index. Ignore mutations inside chrome whose text the index
-  // excludes (copy labels, KaTeX MathML), and just invalidate the cached index
-  // for real content changes; only annotation geometry needs a re-measure.
+  // excludes (copy labels, KaTeX MathML). A relevant mutation drops the cache
+  // and schedules one coalesced refresh when search or annotations consume it.
   useEffect(() => {
     const markdown = markdownRef.current
     if (!markdown || typeof MutationObserver !== 'function') return undefined
@@ -440,23 +849,29 @@ export function BetterMarkdownReader(props) {
         const target = record.target
         const element = target?.nodeType === 1 ? target : target?.parentElement
         if (element && typeof element.closest === 'function'
-          && element.closest('.katex-mathml, [data-text-interaction-exclude], button, svg, script, style, noscript, template, [hidden]') !== null) continue
+          && element.closest(EXCLUDED_MUTATION_SELECTOR) !== null) continue
         relevant = true
         break
       }
       if (!relevant) return
       textIndexRef.current = null
-      geometryRefreshRef.current?.()
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      const rapid = streamingRef.current || (lastBodyChangeAtRef.current > 0
+        && now - lastBodyChangeAtRef.current < CONTENT_BURST_WINDOW_MS)
+      scheduleDerivedRefresh(rapid ? 'stream' : 'settle')
     })
     observer.observe(markdown, { subtree: true, childList: true, characterData: true })
     return () => observer.disconnect()
-  }, [resourceAddress, content?.kind])
+  }, [resourceAddress, content?.kind, scheduleDerivedRefresh])
 
   // Paint annotations with the Custom Highlight API so glyphs keep their own contrast.
   // Older Chromium falls back to the DOM rectangles rendered inside `.bmr-highlights`.
   const highlightKey = useMemo(() => annotations.map(annotation => `${annotation.id}\u0002${annotation.color}`).join('\u0001'), [annotations])
   useEffect(() => {
     if (!cssHighlightsSupported) return undefined
+    // Plain reading must not build the full visible-text index just to paint
+    // zero annotations; the previous cleanup already removed any old names.
+    if (annotationsRef.current.length === 0) return undefined
     const index = getTextIndex()
     const names = HIGHLIGHT_COLORS.map(color => `${highlightPrefix}-${color}`)
     if (index) {
@@ -473,26 +888,37 @@ export function BetterMarkdownReader(props) {
       }
     }
     return () => { for (const name of names) CSS.highlights.delete(name) }
-  }, [highlightKey, geometry, getTextIndex, highlightPrefix])
+  }, [highlightKey, geometry, textEpoch, getTextIndex, highlightPrefix])
 
   // Find-in-document: highlight every match, with the stepping match above the rest.
+  const searchRangesRef = useRef([])
   useEffect(() => {
-    if (!cssHighlightsSupported || !searchOpen || searchMatches.length === 0) return undefined
+    if (!cssHighlightsSupported || !searchOpen || searchMatches.length === 0) {
+      searchRangesRef.current = []
+      return undefined
+    }
     const index = getTextIndex()
-    if (!index) return undefined
-    const others = []
-    const current = []
+    if (!index) { searchRangesRef.current = []; return undefined }
+    const ranges = new Array(searchMatches.length).fill(null)
     searchMatches.forEach((match, position) => {
-      const range = createRangeForOffsets(index, match.start, match.end)
-      if (!range) return
-      if (position === activeSearchIndex) current.push(range)
-      else others.push(range)
+      ranges[position] = createRangeForOffsets(index, match.start, match.end)
     })
-    const names = [`${highlightPrefix}-search`, `${highlightPrefix}-search-current`]
-    CSS.highlights.set(names[0], makeHighlight(others, 1))
-    CSS.highlights.set(names[1], makeHighlight(current, 2))
-    return () => { for (const name of names) CSS.highlights.delete(name) }
-  }, [searchOpen, searchMatches, activeSearchIndex, renderedText, highlightPrefix, getTextIndex])
+    searchRangesRef.current = ranges
+    const name = `${highlightPrefix}-search`
+    CSS.highlights.set(name, makeHighlight(ranges.filter(Boolean), 1))
+    return () => { CSS.highlights.delete(name) }
+  }, [searchOpen, searchMatches, renderedText, textEpoch, highlightPrefix, getTextIndex])
+
+  // Stepping only swaps one active range: all-match ranges stay cached so
+  // Enter/Shift+Enter does not recreate hundreds of Range objects.
+  useEffect(() => {
+    if (!cssHighlightsSupported) return undefined
+    const name = `${highlightPrefix}-search-current`
+    const range = searchOpen ? searchRangesRef.current[activeSearchIndex] : null
+    if (range) CSS.highlights.set(name, makeHighlight([range], 2))
+    else CSS.highlights.delete(name)
+    return () => { CSS.highlights.delete(name) }
+  }, [searchOpen, activeSearchIndex, searchMatches, textEpoch, highlightPrefix])
 
   // Keep the active find match comfortably inside the reading viewport.
   useEffect(() => {
@@ -502,9 +928,12 @@ export function BetterMarkdownReader(props) {
       const scroller = scrollerRef.current
       const match = searchMatches[activeSearchIndex]
       if (!markdown || !scroller || !match) return
-      const index = getTextIndex()
-      if (!index) return
-      const range = createRangeForOffsets(index, match.start, match.end)
+      let range = searchRangesRef.current[activeSearchIndex]
+      if (!range) {
+        const index = getTextIndex()
+        if (!index) return
+        range = createRangeForOffsets(index, match.start, match.end)
+      }
       if (!range) return
       const rect = range.getBoundingClientRect()
       if (rect.width <= 0 && rect.height <= 0) return
@@ -590,8 +1019,15 @@ export function BetterMarkdownReader(props) {
     const rect = range.getBoundingClientRect()
     if (rect.width <= 0 && rect.height <= 0) { setSelection(null); return }
     setOverlay(null)
-    setSelection({ ...anchor, heading: findHeadingPlainTextForRange(markdown, range), rect: rectSnapshot(rect) })
-  }, [showToast, t, getTextIndex])
+    // A selection in a just-appended stream tail may be ahead of the throttled
+    // heading collection; flush before resolving its section label.
+    if (headingTimerRef.current) flushHeadings()
+    setSelection({
+      ...anchor,
+      heading: findHeadingPlainTextForRange(markdown, range, headingsRef.current),
+      rect: rectSnapshot(rect),
+    })
+  }, [showToast, t, getTextIndex, flushHeadings])
 
   useEffect(() => {
     const onMouseUp = event => {
@@ -618,9 +1054,10 @@ export function BetterMarkdownReader(props) {
 
   useEffect(() => {
     const onSelectionChange = () => {
+      if (selectionRef.current === null) return
       const native = window.getSelection()
       if (!native || native.rangeCount === 0 || native.isCollapsed || !markdownRef.current?.contains(native.anchorNode)) {
-        setSelection(current => (current === null ? current : null))
+        setSelection(null)
       }
     }
     document.addEventListener('selectionchange', onSelectionChange)
@@ -718,7 +1155,7 @@ export function BetterMarkdownReader(props) {
     })
   }, [canAsk, fileName, openOverlay, overlay, showToast, t])
 
-  const submitAsk = useCallback(question => {
+  const submitAsk = useCallback((question, composer = {}) => {
     const currentOverlay = overlay
     if (!currentOverlay || currentOverlay.type !== 'ask') return
     const payload = currentOverlay.ask
@@ -735,9 +1172,8 @@ export function BetterMarkdownReader(props) {
     message += `\n\n${trimmed}`
     // Insert through the revision-guarded editor path instead of replacing the
     // draft: staged attachments, reference chips and any existing text survive.
-    const composer = composerStateRef.current
-    const hasExistingText = composer.draft.trim() !== ''
-    const hasContent = hasExistingText || composer.attachmentCount > 0
+    const hasExistingText = composer.hasExistingText === true
+    const hasContent = composer.hasContent === true
     let inserted = false
     try {
       const text = `${hasExistingText ? '\n\n' : ''}${message}`
@@ -772,9 +1208,15 @@ export function BetterMarkdownReader(props) {
     const scrollerRect = scroller.getBoundingClientRect()
     const headingRect = heading.el.getBoundingClientRect()
     const top = Math.max(0, scroller.scrollTop + (headingRect.top - scrollerRect.top) - 68)
+    commitHeading(heading.id)
     scroller.scrollTo({ top, behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
     setOverlay(null)
-  }, [])
+  }, [commitHeading])
+
+  const markHeadingLayoutDirty = useCallback(() => {
+    headingLayoutDirtyRef.current = true
+    recomputeScrollState()
+  }, [recomputeScrollState])
 
   const changeSearchQuery = useCallback(value => {
     setSearchQuery(value)
@@ -849,7 +1291,7 @@ export function BetterMarkdownReader(props) {
     const native = window.getSelection()
     if (native && !native.isCollapsed) return
     const article = articleRef.current
-    if (!article) return
+    if (!article || annotationsRef.current.length === 0 || Object.keys(geometryRef.current).length === 0) return
     const base = article.getBoundingClientRect()
     const x = event.clientX - base.left
     const y = event.clientY - base.top
@@ -921,9 +1363,9 @@ export function BetterMarkdownReader(props) {
   } else if (overlay?.type === 'ask' && overlay.ask) {
     overlayContent = (
       <FloatingPanel key={`ask-${overlay.seq}`} anchor={overlay.anchor} width={408} align={overlay.align} vars={cssVars} onClose={closeOverlay} ariaLabel={t('ask.title')} className="bmr-ask-pop">
-        <AskPanel
-          payload={overlay.ask} draft={draft} hasAttachments={attachmentCount > 0}
-          canAsk={canAsk} onSubmit={submitAsk} onClose={closeOverlay} t={t}
+        <AskPanelLive
+          useInput={useInput}
+          payload={overlay.ask} canAsk={canAsk} onSubmit={submitAsk} onClose={closeOverlay} t={t}
         />
       </FloatingPanel>
     )
@@ -991,14 +1433,17 @@ export function BetterMarkdownReader(props) {
       </div>
 
       <main className="bmr-main">
-        {stats.units > 0 || annotations.length > 0 ? (
-          <div className="bmr-docmeta">
+        {showDocMeta ? (
+          <div className="bmr-docmeta" aria-busy={statsPending || undefined}>
             {stats.units > 0 ? <span>{t('stats.summary', { units: stats.units.toLocaleString(), minutes: stats.minutes })}</span> : null}
             {annotations.length > 0 ? <span>{t('stats.annotations', { count: annotations.length })}</span> : null}
+            {statsPending && annotations.length === 0 ? (
+              <span className="bmr-docmeta-placeholder" aria-hidden="true">{'\u00A0'}</span>
+            ) : null}
           </div>
         ) : null}
         {split && split.source.trim() !== '' ? (
-          <details className="bmr-frontmatter">
+          <details className="bmr-frontmatter" onToggle={markHeadingLayoutDirty}>
             <summary><IconChevronDown size={13} /><span>{t('frontmatter.title')}</span></summary>
             {frontmatterRows.length > 0 ? (
               <dl className="bmr-frontmatter-grid">
@@ -1072,3 +1517,5 @@ export function BetterMarkdownReader(props) {
     </div>
   )
 }
+
+export const BetterMarkdownReader = memo(BetterMarkdownReaderView, readerPropsEqual)

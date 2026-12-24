@@ -2,6 +2,8 @@
 
 [English](README.md) | 中文
 
+> **已于 2026-12-24 归档，不再维护。** 仅保留 1.0.x 实现作历史记录；该实现在超大文档快速滚动时仍有卡顿，将从零重写新的阅读器。
+
 为 **DeepSeek Harness（DSH）** 右侧文件预览打造的长文 Markdown 阅读器。打开 `.md` / `.markdown` 文件时自动启用「精读」，复用宿主已有的 GFM、KaTeX 数学公式、代码块复制/换行与图片解析，并在其上提供排版调节、阅读底色、可排版公式的目录、全文查找、原位高亮批注和选中问 Agent 等阅读工具。
 
 > 已在 DSH Desktop/Web `0.3.0-rc.4` 验证；声明兼容 `>=0.3.0-rc.1 <0.4.0-0`。
@@ -13,7 +15,7 @@
 - **全文查找**：`Ctrl+F`（或工具栏按钮）在渲染后的正文中高亮并跳转匹配，不匹配隐藏的 MathML 或 Markdown 语法。
 - **原位高亮与批注**：五色高亮、批注卡片、笔记钉、批注列表（定位/删除/撤销）和 Markdown 导出；文档改动后按偏移与前后文自动重新定位。
 - **选中文字问 Agent**：解释、总结、批判分析、举例说明、翻译或自由提问，自动附带文档名、章节、原文与我的批注。
-- **为长文性能而设计**：稳态滚动不触发逐帧 React 重渲染、不逐标题读取布局、不重建文本索引；详见[性能](#性能)。
+- **为长文性能而设计**：宿主滚动重渲染被 memo 拦截，稳态滚动不触发逐帧 React 重渲染、不逐标题读取布局、不重建文本索引；稳定内容首帧同步就绪，突发内容合并刷新；详见[性能](#性能)。
 
 ## 截图
 
@@ -75,35 +77,57 @@
 - 完整中英文界面文案、`aria-label`、`aria-pressed`、`role="dialog"`/`role="status"`，以及 `prefers-reduced-motion` 适配。
 - 面板在视口边缘自动翻转与钳制，窄预览栏下工具栏会先收起当前章节、再收起文字标签，保留可访问名称与悬浮提示。
 - 笔记钉为 24×24 px，读屏标签包含该条原文的摘录；撤销删除后的恢复提示会实际显示。
-- 进度条保留 `role="progressbar"` 与实时的 `aria-valuenow`，但通过 DOM ref 更新，不再因每一帧滚动触发 React 重渲染。
+- 进度条保留 `role="progressbar"` 与 `aria-valuenow`，但通过 DOM ref 更新，且仅在整个百分比变化时写入，不再因每一帧滚动触发 React 重渲染。
 
 ## 性能
 
-阅读器正文直接复用宿主已 `memo` 的 `MarkdownText`；真正会放大开销的是插件自己的滚动与测量路径。针对旧代码的审计定位了以下热点，现已修复：
+阅读器正文直接复用宿主已 `memo` 的 `MarkdownText`；插件只叠加排版、目录、查找、批注与滚动 HUD。2026-12-24 的第二轮优化用真实 DSH Web 预览（隔离 profile、headless Edge 159、1440×900；436,764 B / 163 标题 / 40 代码块 / 194 个 KaTeX 公式的 fixture；同脚本同环境，3 次中位数）复核了“滚动与流式时谁在反复工作”。基准脚本、覆盖率与原始结果在 `.local/perf/`、`.local/algorithm-audit/`、`.local/audit-reader/`（开发工件，不打包）；1.0.0 首轮的索引/滚动改动见 [CHANGELOG](CHANGELOG.md)。
 
-| 改动前 | 改动后 |
-| --- | --- |
-| 标题采集、批注几何、批注高亮、查找高亮、查找滚动、每次选区 mouseup 各自重建全篇可见文本索引。 | 按正文版本共享同一个文本索引缓存，按需构建：不搜索、不批注的普通文档打开时不构建。相关 DOM 变化（含 Shiki 懒高亮、换行切换）会使缓存失效。 |
-| 即使没有批注，几何 effect、`ResizeObserver`、`MutationObserver`、`fonts.ready` 也会运行，在每次流式 chunk 或代码块懒高亮时触发全量索引构建和强制布局读取。 | 没有批注时几何 effect 直接退出。有批注时复用缓存索引，只在锚点、排版、宽度或内容变化时重测矩形；DOM 观察器过滤被排除的界面装饰，只做缓存失效与合并调度。 |
-| 每一滚动帧都 `setProgress` 重渲染整个 reader，逐标题读取 `getBoundingClientRect()`，并无条件更新选区状态。 | 布局变化时只缓存一次标题偏移；滚动时用二分查找当前标题。进度条经 ref 直接写入，只有当前章节变化才更新 state。 |
-| 吸顶工具栏在滚动正文上使用 `backdrop-filter: blur(14px) saturate(1.15)`。 | 工具栏改为不透明的主题底色，不再每帧做全宽模糊与饱和合成。 |
-| 批注高亮 effect 依赖整个批注数组，批注里每敲一个字都重建全篇索引。 | 高亮重绘只依赖 id/颜色签名与几何；文字备注输入不再重建索引或重新测量。 |
-| `buildTextIndex` 对每个文本节点调用 `closest()`，`createRangeForOffsets` 每次线性扫描全部条目。 | `TreeWalker` 直接拒绝整棵被跳过的子树（隐藏 MathML、按钮、排除区）而不遍历其中文本；文本用数组一次拼接；Range 查找改为二分。 |
+| 发现的热点 | 本轮改动 | 实测 |
+| --- | --- | --- |
+| 宿主滚动时把 `scrollTop` 写回 store，整个阅读器组件 8 秒内被调用 503–721 次（实际仅 6 次当前章节变化）。 | `React.memo` 包装导出组件，只比较其真正消费的 7 个 props（`content`、`resourceAddress`、`t`、`useResource`、`useInput`、`inputActions`、`useSession`）；HUD 仍由 refs 更新。 | 覆盖率：组件调用 503–721 → 6–7 次/8 秒（119–259 次 `readerPropsEqual` 证明父级重渲染被拦截）。批注长文滚动脚本 1090→588 ms、task 4011→2718 ms；普通长文脚本 887→571 ms；步进 p95 ≈18 ms、60 fps。 |
+| 打开时一次性克隆全部标题 KaTeX HTML（50/150/300 个数学标题实测 5.6/16.4/30.1 ms，150 标题常驻约 0.58 MB）；每次内容变化重建标题模型；零批注也会在 effect 中构建全篇文本索引。 | 标题模型按元素/签名缓存复用；KaTeX HTML **按需水合**，只为当前章节和实际打开的目录行克隆净化；零批注跳过批注高亮与几何；稳定内容在布局阶段同步采集标题与统计，使目录和统计首帧就绪。 | 零批注滚动：`buildTextIndex`、`collectHeadingModels`、`countReadingStats` 均为 0。长文冷开 reader root 1709.7→1532.2 ms、settled 2152.9→2041.4 ms；短文冷开 900.1→692.9 ms；软开长文 1039.5→942.5 ms、settled 1596.8→1547.3 ms。 |
+| 每个流式/追加 chunk 重跑统计、标题、几何和查找，`MutationObserver` 还可能造成第二次索引与几何测量；Shiki 换掉文本节点后旧 CSS Highlight Range 失效；批注重定位从头扫描；元素边界选区逐条 `intersectsNode`。 | 合并的几何+查找派生刷新（rAF、200 ms 节流、被动 DOM 变化 120 ms 防抖），索引重建后递增 `textEpoch` 重挂 Range；`resolveAnnotation` 从旧偏移向两侧就近搜索；元素边界用 `Range.comparePoint` 二分；`mergeClientRects` 二分分组；`countReadingStats` 单遍扫描（1 MB 13.7→8.5 ms；10,588 例对拍＋check 内随机对拍）；按到达间隔识别快速内容突发（不只看 `eof`），节流标题/查找/几何、320 ms 防抖统计，500 ms 尾部补一次完整标题偏移。 | 120 个真实文件追加批次：普通脚本/批 45.0→22.2 ms、长任务总时长 13021→7738 ms（−41%）；批注脚本/批 40.6→20.6 ms、长任务总时长 12742→6298 ms（−51%）。批注流式：`resolveAnnotation` 960→320、`gBCR` 5420→2160（−60%）、`collectHeadingModels` 40→24、`HeadingContent` 渲染 80→40。 |
+| 查找步进重建全部 500 个 Range；目录/批注列表/标题 DOM 随无关状态重渲染；主输入框每敲一个字都重渲染阅读器；打开无批注文档也写 `localStorage`。 | 搜索 Range 按查询缓存，Enter/Shift+Enter 只替换当前匹配 Highlight；`OutlinePanel`/`OutlineItem`/`NotesPanel`/`HeadingContent` 记忆化；草稿/附件订阅下沉进只打开的 Ask 面板；仅在确有批注修改时写存储；`aria-valuenow` 仅在整个百分比变化时写。 | 搜索 9 个按键：总 wall 114.8→58.0 ms、总脚本 36.5→18.7 ms；每键中位 wall 12.0→6.2 ms、脚本 4.16→2.10 ms。仍为 500+ 匹配与 500+1 高亮，Enter/Shift+Enter 正常。无批注打开不写存储。 |
+| 统计/批注行异步出现会把正文下推一行；选区标题每次重新提取；Shiki 激活后批注位置重测造成布局/长任务。 | 稳定内容布局阶段同步算统计并填充；突发流式时预留 `bmr-docmeta` 行并 `aria-busy`；选区标题直接读缓存的模型，流尾选区先 flush 待处理标题。 | 软开/切换时 docmeta 不再高度跳动；DOM 标题出现后 6–12 ms 目录按钮即可用；选区标题查找 1.7→0.2 ms（真实 DOM 基准）；Shiki 激活 + 批注：wall 263→224 ms、layout 46→38 ms、长任务 1→0（同组探测）。 |
 
-因此稳态滚动期间：**0 次文本索引构建**、**0 次逐标题布局读取**、**0 次 React 重渲染**（直到当前章节改变）。滚动仍是浏览器原生滚动；插件只加一个 passive 监听与一次合并的 `requestAnimationFrame`。
+因此稳态滚动期间：**0 次文本索引构建**、**0 次逐标题布局读取**、**0 次插件状态触发的 React 重渲染**（直到当前章节改变）；宿主父级滚动重渲染被 memo 拦截。滚动仍是浏览器原生滚动。
+
+**实测与边界**
+
+- 环境：真实 DSH Web UI、隔离 profile/测试工作区、headless Edge 159、1440×900；每场景 3 次中位数。BEFORE 为旧 `lib/client.js`（201,529 B，SHA256 `B453B6CC…`），AFTER 为第二轮构建（222,885 B，SHA256 `B9B51E31…`）；快速滚动一轮的实测见下文。绝对毫秒包含 DSH 启动、MarkdownText 解析、Shiki 首次加载等宿主开销，冷开/软开对宿主 CPU/缓存尤其敏感（不同轮 cold reader root 在 1436–2192 ms 间波动）；请以操作计数和同条件对照为准，不要跨机器比较。完整前后表见 `.local/perf/out/before-after-final2-report.md`。
+- 宿主会在**每次文件追加自动刷新时重新挂载整个 reader DOM**（DOM 节点、`useId`、`Observer` 实测证明；这是宿主 slot 行为）。因此每批仍需一次同步标题/统计初始化；本轮靠懒 KaTeX、缓存/复用、单遍统计和减少几何/偏移重测来降低每批成本。自动刷新每批仍可能有一次宿主长任务（普通 116/120、批注 104/120）。跨批 200 ms 节流只在 reader 保持挂载的流式更新中生效。
+- 批注/查找高亮在快速流式突发中最多晚约 200 ms 刷新；暂停或结束后 320–500 ms 内补齐统计与最终偏移；静态打开与目录在首帧同步就绪。长文冷开/软开的改善较小（reader root −10%/−9%，settled −5%/−3%），且冷开 reader 阶段长任务略增（1→2 次，306→371 ms；总长任务 6→5），绝对时间对宿主波动很敏感；上表保留实测差值而不夸大。
+- `resolveAnnotation` 对常见引用（出现 ≤6000 次）保持精确；出现更多时查距旧偏移最近的 6000 次而非最左 6000 次。前文删除导致偏移左移时仍走完整扫描，是剩余热点。
+- 无标题或空文档不显示占位行；无可见字符正文的统计为 0。
+
+### 快速滚动（第三轮）
+
+同一份 436,764 B 长文的快速滚动 trace 表明，剩余卡顿并非 React 工作：吸顶工具栏（sticky toolbar）在每次“当前章节”变化时都会改写其中的文本，Chromium 随后重排整篇阅读器（17–18k 个布局对象，平均每次 ≈36 ms；21 次变化 → 5 秒/30,000 px 程序化探测中 25 次布局、913.7 ms）。把章节标签隐藏后只剩 4 次宿主 Shiki 布局。
+
+现在“当前章节”只在滚动真正停下后提交（尾部 140 ms 空闲计时；不使用 `scrollend`，因为 Chromium 每个滚轮 tick 都会触发它）。滚动期间只改 ref；空闲结算会重新读取最终的 `scrollTop`，并用滚动时间戳兜底，避免目录跳转清掉计时器后标签一直卡在待提交状态。目录跳转仍然立即提交。
+
+程序化 5 秒 / 30,000 px 探测，改前 → 改后：整篇布局 **25 / 913.7 ms → 5 / 192.3 ms**，≥40 ms 布局 **3 → 1**，章节标签文本/title/aria 变更 **94 → 6**，标签尺寸变化 **14 → 4**，rAF p99 **50.1 → 4.4 ms**，长任务 **11 → 5**。剩余 192.3 ms 布局中 158.7 ms 来自 4 次宿主 `MarkdownText` 的 Shiki 懒高亮（每次 33–53 ms，仍被吸顶工具栏放大），最后 1 次是停止后的单次标签提交（33.6 ms）。
+
+**原生 CDP `mouseWheel` 实测**（headless Edge 159、同一长文；4.1 秒内 36 个事件 / 12 组上下交替突发，再等 0.9 秒稳定；D3395535 对比 B9B5）：
+
+- 连续快速上下（40 个事件、每 90 ms 一个）：布局 **3–4 次 / 60–91 ms 对比 31–33 次 / 628–1,124 ms**，rAF p99 **4.4–8.3 ms 对比 41.8–100 ms**，批注+目录场景长任务 **2 次 / 142–197 ms 对比 28–33 次 / 2,209–2,465 ms**，滚动中标签文本/title/aria 更新 **0–4 次对比 140–148 次**。这是连续快滚的平滑情形。
+- 分段甩滚（一组 3 个滚轮事件相隔 45 ms，换个方向前停约 270 ms）：布局 **15 次 / 295–372 ms 对比 34–36 次 / 683–823 ms**，rAF p99 **37–50 ms 对比 42–58 ms**，滚动中标签更新 **48 次对比 148 次**。140 ms 空闲计时会落在每个 270 ms 间隙里，因此每组仍提交一次并重排整篇一次：比改前约少 2.3 倍工作，但“停一下再反向滚”仍未完全消除。已实测的可选 320 ms 空闲变体可把该模式压到 **4 次布局 / 90–142 ms、rAF p99 4.5–8.5 ms、滚动中 0 次标签提交**（停止后约 322 ms 提交）；它保存在 `team/optional-idle320/`，本轮未部署。
+
+滚动进行中可见标签会停留在上一节，停下后补齐。原生滚轮数据来自真实 DSH Web UI（隔离 profile、1440×900）；最终构建 D3395535（224,717 B），发布版本号 1.0.1。
 
 ## 安装
 
 ### DSH Desktop / Web
 
-1. 从 [Releases](https://github.com/genhao3aaa/dsh-better-markdown-reading/releases) 下载最新的 `dsh-better-markdown-reading-1.0.0.tgz`（或克隆本仓库）。
+1. 从 [Releases](https://github.com/genhao3aaa/dsh-better-markdown-reading/releases) 下载最新的 `dsh-better-markdown-reading-1.0.1.tgz`（或克隆本仓库）。
 2. 在 DSH 打开「插件」，添加该发布包或本仓库目录；确认 bundle 行与 `better-markdown-reading` 插件行均已启用。
 3. 在右侧预览中打开任意 `.md` / `.markdown` 文件；可随时通过预览的查看器菜单在「精读」与内置「Markdown」之间切换。
 
 使用 DSH CLI 管理 profile 时，可直接安装发布包：
 
 ```sh
-dsh plugin --profile web add https://github.com/genhao3aaa/dsh-better-markdown-reading/releases/download/v1.0.0/dsh-better-markdown-reading-1.0.0.tgz
+dsh plugin --profile web add https://github.com/genhao3aaa/dsh-better-markdown-reading/releases/download/v1.0.1/dsh-better-markdown-reading-1.0.1.tgz
 ```
 
 维护者请参阅 [docs/RELEASE.md](docs/RELEASE.md) 中的打包、GitHub Release 与插件目录清单。
@@ -172,9 +196,9 @@ npm run build:watch
 
 ## 验证
 
-`npm run check` 检查包清单/导出/图标、中英文文案键一致、设置清洗、预设与全色域自定义背景对比度、高亮/查找色对比度、批注迁移隔离、批注落盘与 Markdown 导出、文本锚点、查找匹配与 500 条上限探测、矩形合并、标题模型提取/净化/错误回退、滚动指标纯函数、性能热点守卫，以及构建产物语法与模块注册格式。
+`npm run check` 检查包清单/导出/图标、中英文文案键一致、设置清洗、预设与全色域自定义背景对比度、高亮/查找色对比度、批注迁移隔离、批注落盘与 Markdown 导出、文本锚点、元素边界选区 `comparePoint` 与回退、查找匹配与 500 条上限探测、矩形二分合并、单遍统计与 400 例随机对拍、批注重定位的向外搜索、标题模型提取/净化/缓存/懒水合/流式 TeX→KaTeX 替换、滚动指标纯函数、memo/突发调度/零批注/首帧守卫等性能热点，以及构建产物语法与模块注册格式。
 
-开发期间还使用一套临时 headless Chromium 测试，把真实的 DSH `MarkdownText`/KaTeX primitives 与真实 reader、目录、批注和布局代码装在一起，执行 113 项断言：覆盖行内/展示公式标题、粗体 + 代码混合标题、错误 TeX 回退、目录打开/跳转/当前项高亮/重开焦点/Esc、两行截断、当前章节公式、进度条、查找、批注，以及在真实 DSH 预览中切换查看器。该测试套件不随仓库分发。
+开发期间还用隔离 profile 与真实 DSH Web UI（headless Edge 159 + CDP）执行了 29 项功能冒烟：长文 163 标题/194 KaTeX 首帧水合、目录打开/跳转/滚动跟踪、查找 500+ 匹配与全部高亮、Enter/Shift+Enter、批注 8 条/4 钉/五色高亮、Shiki 激活后批注位置、文档切换恢复、流式 chunk 的标题与统计稳定；并完成打开、8 秒滚动、搜索、120 批真实文件追加和 Shiki 激活的前后性能矩阵（见[性能](#性能)）。临时 harness 与原始数据在 `.local/perf/`，不随仓库分发。
 
 ## 许可证
 

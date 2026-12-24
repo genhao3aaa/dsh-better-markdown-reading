@@ -2,6 +2,8 @@
 
 English | [中文](README.zh.md)
 
+> **Archived 2026-12-24 — no longer maintained.** Kept for history only; the 1.0.x reader still janked on very large fast-scroll documents, so a from-scratch rewrite is planned separately.
+
 A calm, long-form Markdown reader for **DeepSeek Harness (DSH)** file previews. Open a `.md` or `.markdown` file and the right-hand preview starts in **Deep Read**, keeping the host's GFM, KaTeX math, code copy/wrap and image handling while adding typography controls, reading themes, a typeset table of contents, in-document search, in-place highlights and notes, and selection-to-Agent questions.
 
 > Tested with DSH Desktop/Web `0.3.0-rc.4`; compatible range: `>=0.3.0-rc.1 <0.4.0-0`.
@@ -13,7 +15,7 @@ A calm, long-form Markdown reader for **DeepSeek Harness (DSH)** file previews. 
 - **Find in document** — `Ctrl+F` (or the toolbar button) highlights matches in rendered text and steps through them, without matching hidden MathML or Markdown syntax.
 - **In-place highlights and notes** — five highlight colors, annotation cards, note pins, an annotation list with jump/delete/undo, and Markdown export. Anchors relocate by offset and surrounding context when the document changes.
 - **Ask the Agent about a passage** — explain, summarize, critique, give an example, translate or ask a custom question with document name, section, quote and note attached.
-- **Built for long documents** — the scroll hot path does no per-frame React render, no per-heading layout read and no text-index rebuild; see [Performance](#performance).
+- **Built for long documents** — parent scroll renders are memo-blocked, steady scrolling does no per-frame React render, no per-heading layout read and no text-index rebuild; settled headings/stats hydrate before paint while bursts coalesce. See [Performance](#performance).
 
 ## Screenshots
 
@@ -74,35 +76,58 @@ A calm, long-form Markdown reader for **DeepSeek Harness (DSH)** file previews. 
 - Full Chinese and English copy, `aria-label`, `aria-pressed`, `role="dialog"` / `role="status"`, and `prefers-reduced-motion` support.
 - Floating panels clamp and flip against the viewport. On narrow preview panes the toolbar first hides the current-section label and then collapses button captions, keeping accessible names and tooltips.
 - Note pins are 24×24 px; their screen-reader label includes an excerpt of the quoted passage. Undoing a deletion shows its own confirmation.
-- The progress bar keeps `role="progressbar"` and a live `aria-valuenow` while being updated through a DOM ref, not a React render on every scroll frame.
+- The progress bar keeps `role="progressbar"` and an `aria-valuenow` updated through a DOM ref only when the whole percent changes, not on every scroll frame.
 
 ## Performance
 
-The reader wraps the host's memoised `MarkdownText` renderer, so the plugin's own scroll path was the place where work multiplied. A focused audit of the old code found these hot spots, now fixed:
+The reader wraps the host's memoised `MarkdownText`; the plugin only layers typography, outline, find, annotations and the scroll HUD. A second pass on 2026-12-24 profiled the real DSH Web preview (isolated profile, headless Edge 159, 1440×900; 436,764 B fixture with 163 headings, 40 code blocks and 194 KaTeX formulas; same scripts/environment, median of 3) to see what still did repeated work while reading. Harnesses and raw results live under `.local/perf/`, `.local/algorithm-audit/` and `.local/audit-reader/` (development artifacts, not packed); the first 1.0.0 pass is recorded in [CHANGELOG](CHANGELOG.md).
 
-| Before | After |
-| --- | --- |
-| The full visible-text index was rebuilt for headings, annotation geometry, annotation highlights, search highlighting, search scrolling and every selection mouse-up. | One cached text index per content revision is shared by all of those callers. It is built lazily — opening a plain document without searching or annotating does not build it at all. A relevant DOM mutation clears the cache, covering Shiki's lazy code highlighting and wrap toggles. |
-| Annotation geometry, `ResizeObserver`, `MutationObserver` and `fonts.ready` ran even with zero annotations, forcing a full index build and layout read on every streaming chunk or code-block activation. | Geometry exits immediately when there are no annotations. With annotations, it reuses the cached index and only re-measures rectangles when anchors, typography, width or content change. The DOM observer now filters excluded chrome and only invalidates/schedules. |
-| Every scroll frame called `setProgress`, re-rendering the reader, read every heading's `getBoundingClientRect()` and unconditionally updated selection state. | At most one cached offset measurement per layout; scrolling binary-searches cached heading offsets. The progress bar is written through refs, and only a change of active heading updates state. |
-| The sticky toolbar used `backdrop-filter: blur(14px) saturate(1.15)` over the scrolling article. | The toolbar uses an opaque theme background. There is no per-frame blur or saturation pass. |
-| Annotation highlights rebuilt the full index on every edit to a note because the effect depended on the whole annotation array. | Highlight repaint depends on an id/colour signature plus geometry; typing a note does not re-index or re-measure. |
-| `buildTextIndex` tested `closest()` for every text node and `createRangeForOffsets` scanned all entries per range. | `TreeWalker` rejects skipped subtrees (hidden MathML, buttons, excluded chrome) instead of visiting their text; entries are joined once; range lookup uses binary search. |
+| Hot spot found | This pass | Observed |
+| --- | --- | --- |
+| The preview writes `scrollTop` to its store on every scroll, re-rendering the slot subtree; the reader ran **503–721 times per 8 s** while only 6 active headings changed. | `React.memo` around the exported reader compares only the seven props it consumes (`content`, `resourceAddress`, `t`, `useResource`, `useInput`, `inputActions`, `useSession`); the HUD still updates by refs. | Coverage: **503–721 → 6–7** reader renders per 8 s (119–259 `readerPropsEqual` calls show rejected parent renders). Annotated scroll script **1090 → 588 ms**, task time **4011 → 2718 ms**; plain script **887 → 571 ms**; paced p95 ~18 ms at 60 fps. |
+| A long document eagerly cloned every heading's KaTeX HTML (5.6/16.4/30.1 ms for 50/150/300 math headings; ~0.58 MB retained at 150); every content change rebuilt heading models; zero annotations still built the full text index in an effect. | Heading models are cached and reused; KaTeX HTML **hydrates lazily**, only for the current section and outline rows actually painted; zero-annotation documents skip annotation geometry and highlights. Settled revisions collect headings and stats in the layout pass so the outline and stats are present at first paint. | Zero-annotation scrolling: `buildTextIndex`, `collectHeadingModels`, `countReadingStats` all **0**. Cold long reader root **1709.7 → 1532.2 ms**, settled **2152.9 → 2041.4 ms**; cold small **900.1 → 692.9 ms**; soft long **1039.5 → 942.5 ms**, settled **1596.8 → 1547.3 ms**. |
+| Each stream/append chunk re-ran stats, headings, geometry and search; `MutationObserver` could cause a second index and measure; after Shiki replaced text nodes, CSS Highlight Ranges pointed at removed nodes; `resolveAnnotation` scanned all occurrences; element-boundary selection tested every entry with `intersectsNode`. | One coalesced geometry+search refresh (rAF, 200 ms throttle, 120 ms passive-DOM settle); rebuilt indexes bump `textEpoch` to remount CSS Highlight Ranges; `resolveAnnotation` searches nearest-first from the old offset; element boundaries use `Range.comparePoint` binary search; `mergeClientRects` groups with binary search; `countReadingStats` is one pass (1 MB 13.7→8.5 ms; 10,588-case parity plus in-check random parity); rapid content bursts (detected by inter-update time, not just `eof`) throttle headings/search/geometry and debounce stats for 320 ms, with a 500 ms trailing full offset settle. | 120 real append chunks: plain per-chunk script **45.0 → 22.2 ms**, long-task total **13021 → 7738 ms** (−41%); annotated per-chunk script **40.6 → 20.6 ms**, long-task total **12742 → 6298 ms** (−51%). Annotated stream: `resolveAnnotation` **960 → 320**, `gBCR` **5420 → 2160** (−60%), `collectHeadingModels` **40 → 24**, `HeadingContent` renders **80 → 40**. |
+| Search stepping rebuilt all 500 Ranges; outline/notes/heading DOM re-rendered with unrelated state; typing in the main composer re-rendered the reader; opening a document with no annotations still wrote `localStorage`. | Search Ranges are cached per query and Enter/Shift+Enter swaps only the current Highlight; `OutlinePanel`/`OutlineItem`/`NotesPanel`/`HeadingContent` are memoised; draft/attachment subscriptions live only in the mounted Ask panel; annotations persist only after a real edit; `aria-valuenow` is written only when the whole percent changes. | Search 9 keystrokes: total wall **114.8 → 58.0 ms**, script **36.5 → 18.7 ms**; per-key median wall **12.0 → 6.2 ms**, script **4.16 → 2.10 ms**; still 500+ matches with 500+1 highlights and working Enter/Shift+Enter. No storage write on opening an unannotated document. |
+| Stats/annotation rows appearing asynchronously shifted the article down; selection heading lookup re-extracted headings; Shiki activation re-measured annotation positions with layout cost. | Settled content computes stats in the layout pass; rapid streams reserve the `bmr-docmeta` row with `aria-busy`; selection headings read the cached models, and a selection in a streaming tail flushes pending heading work first. | No docmeta height jump on open/switch; outline button usable 6–12 ms after heading DOM arrives in the headless smoke; selection heading lookup **1.7 → 0.2 ms** in the real-DOM microbench; Shiki activation + annotations: wall **263 → 224 ms**, layout **46 → 38 ms**, long tasks **1 → 0** in the same probe. |
 
-Steady-state scrolling therefore performs **zero text-index builds**, **zero per-heading layout reads** and **zero React renders** until the active heading changes. Scrolling remains the browser's native scroll; the reader adds only a passive listener and one coalesced `requestAnimationFrame`.
+Steady-state scrolling therefore performs **zero text-index builds**, **zero per-heading layout reads** and **zero plugin-state React renders** until the active heading changes; parent scroll-store renders are rejected by the memo comparator. Scrolling stays native browser scrolling.
+
+**Measured caveats**
+
+- Environment: real DSH Web UI, isolated profile and test workspace, headless Edge 159 at 1440×900; median of 3 reps per scenario. BEFORE is the old `lib/client.js` (201,529 B, SHA256 `B453B6CC…`), AFTER is the second-pass build (222,885 B, SHA256 `B9B51E31…`); the fast-scroll pass is in the next subsection. Absolute milliseconds include DSH boot, `MarkdownText` parsing and Shiki warm-up; cold/soft opens vary with host CPU/cache (cold reader root ranged 1436–2192 ms across runs), so compare same-condition deltas and operation counts rather than cross-machine milliseconds. Full tables: `.local/perf/out/before-after-final2-report.md`.
+- The host **remounts the whole reader DOM on every file-append auto-refresh** (verified with DOM node, `useId`, observer and state resets; this predates these changes and is host slot behaviour). Each chunk therefore still performs one synchronous heading/stats initialization on the fresh mount; this pass cuts its work with lazy KaTeX, model caching, the one-pass stats scanner and fewer duplicate geometry/offset measures. The cross-chunk 200 ms throttle applies only while the reader stays mounted. An auto-refresh chunk can still carry a host long task (116/120 plain, 104/120 annotated).
+- Annotation/search highlights may lag up to ~200 ms during a rapid stream burst; stats and final offsets settle within 320–500 ms after it pauses. Static opens and the outline hydrate in the first layout pass.
+- Some layout/Shiki timing probes are host- and timing-sensitive (single-run trace layout can vary by hundreds of ms between otherwise identical runs); the stable signals are operation counts (e.g. `gBCR` 5300/5420→2120/2160) and script totals above. An intermediate verification build (0F9B8918) recorded faster cold/soft opens and a lower Shiki activation layout; the final guard build keeps its streaming/offset wins and remains faster than BEFORE on open, but cold reader-phase long tasks rose slightly (1→2, 306→371 ms; total cold long tasks 6→5).
+- `resolveAnnotation` stays exact for ordinary quotes (≤6000 occurrences); beyond that it inspects the 6000 occurrences nearest the old offset instead of the leftmost 6000. A leftward offset shift after deletion still takes the full scan and remains a known hot spot.
+- Empty/headingless documents show no placeholder row; whitespace-only bodies report zero stats.
+
+### Fast scroll (third pass)
+
+Fast-scroll traces on the same 436,764 B fixture found the remaining stutter was not React work: the sticky toolbar rewrote its current-section text on every active-heading change, and Chromium then laid out the whole reader (17–18k layout objects, ≈36 ms per change; 21 changes → 25 layouts / 913.7 ms in a 5 s, 30,000 px programmatic probe). Hiding the label left only the four host Shiki layouts.
+
+The active heading now commits only after scrolling settles (140 ms trailing idle timer; `scrollend` is not used because Chromium emits it after each wheel tick). Mid-burst only a ref changes; the idle settle re-reads the final `scrollTop`, and a scroll timestamp keeps a pending heading from ever sticking after an outline jump. Outline jumps still commit immediately.
+
+Programmatic 5 s / 30,000 px probe, before → after: full-document layouts **25 / 913.7 ms → 5 / 192.3 ms**, layouts ≥40 ms **3 → 1**, label text/title/aria mutations **94 → 6**, label resizes **14 → 4**, rAF p99 **50.1 → 4.4 ms**, long tasks **11 → 5**. Of the remaining 192.3 ms layout, 158.7 ms is four host `MarkdownText` Shiki activations (33–53 ms each) that the sticky toolbar still amplifies; the last is the single post-stop label commit (33.6 ms).
+
+**Native CDP `mouseWheel` pass** (headless Edge 159, same fixture, 36 events in 12 alternating bursts over 4.1 s + 0.9 s settle; D3395535 vs B9B5):
+
+- Continuous rapid alternation (40 events, 90 ms apart, up/down): layouts **3–4 / 60–91 ms vs 31–33 / 628–1,124 ms**, rAF p99 **4.4–8.3 ms vs 41.8–100 ms**, annotated long tasks **2 / 142–197 ms vs 28–33 / 2,209–2,465 ms**, label text/title/aria updates during scroll **0–4 vs 140–148**. This is the smooth continuous-scroll case.
+- Bursty flicks (3 wheel ticks 45 ms apart, then a 270 ms gap before the opposite burst): layouts **15 / 295–372 ms vs 34–36 / 683–823 ms**, rAF p99 **37–50 ms vs 42–58 ms**, label updates during scroll **48 vs 148**. The 140 ms idle timer expires in each 270 ms gap, so each burst still commits once and lays out the reader once: ~2.3× less work than before, not eliminated for pause-between-flicks scrolling. A tested optional variant with a 320 ms idle window collapses that pattern to **4 layouts / 90–142 ms, rAF p99 4.5–8.5 ms, 0 in-scroll label commits** (label commits ~322 ms after stop); it is kept in `team/optional-idle320/` and was not deployed in this pass.
+
+The visible label stays on the previous section while a burst is in flight and catches up when it pauses. Native-wheel numbers are real DSH Web UI (isolated profile, 1440×900); final build D3395535 (224,717 B), release version 1.0.1.
 
 ## Install
 
 ### DSH Desktop / Web
 
-1. Download the latest release archive `dsh-better-markdown-reading-1.0.0.tgz` from [Releases](https://github.com/genhao3aaa/dsh-better-markdown-reading/releases) (or clone this repository).
+1. Download the latest release archive `dsh-better-markdown-reading-1.0.1.tgz` from [Releases](https://github.com/genhao3aaa/dsh-better-markdown-reading/releases) (or clone this repository).
 2. In DSH open **Plugins** and add the release archive or local repository directory. Confirm both the bundle row and the `better-markdown-reading` plugin row are enabled.
 3. Open any `.md` / `.markdown` file in the right preview. Use the preview's viewer menu to switch between **精读** and the built-in **Markdown** viewer at any time.
 
 For a CLI-managed profile, install the release archive with DSH's plugin command:
 
 ```sh
-dsh plugin --profile web add https://github.com/genhao3aaa/dsh-better-markdown-reading/releases/download/v1.0.0/dsh-better-markdown-reading-1.0.0.tgz
+dsh plugin --profile web add https://github.com/genhao3aaa/dsh-better-markdown-reading/releases/download/v1.0.1/dsh-better-markdown-reading-1.0.1.tgz
 ```
 
 Maintainers: see [docs/RELEASE.md](docs/RELEASE.md) for the packaging, GitHub release and catalog checklist.
@@ -171,9 +196,9 @@ Node.js 20+ is required for the build scripts. The built `lib/` files are commit
 
 ## Verification
 
-`npm run check` verifies the manifest/exports/icon, matching zh/en dictionary keys, settings sanitising, preset and full-grid custom-background contrast, highlight/find fill contrast, annotation migration and persistence, Markdown export, text anchors, find matching and the 500-result probe, rect merging, heading-model extraction/sanitising/error fallback, scroll-metrics math, the performance hot-path guards, and built-bundle syntax and module registration.
+`npm run check` verifies the manifest/exports/icon, matching zh/en dictionary keys, settings sanitising, preset and full-grid custom-background contrast, highlight/find fill contrast, annotation migration and persistence, Markdown export, text anchors, element-boundary selection (`comparePoint` plus fallback), find matching and the 500-result probe, binary rect merging, single-pass stats with a 400-case random parity corpus, outward annotation relocation, heading-model extraction/sanitising/cache/lazy hydration and streaming TeX→KaTeX replacement, scroll-metrics math, memo/burst-scheduler/zero-annotation/first-paint hot-path guards, and built-bundle syntax and module registration.
 
-During development the reader was also exercised in a headless Chromium instance loading the real DSH `MarkdownText`/KaTeX primitives and the real reader, outline, annotation and layout code: 113 checks covered formula headings (inline, display, bold + code mixed, malformed-TeX fallback), outline opening/jumping/current-item highlighting/reopening focus/Esc, two-line clamping, current-section formula display, progress, search, notes and the live DSH viewer switch. The test harness is not shipped in this repository.
+During development the real DSH Web UI was also exercised with an isolated profile (headless Edge 159 + CDP): 29 functional smoke assertions covered 163 headings / 194 KaTeX on open, outline open/jump/scroll tracking, 500+ search matches with all highlights, Enter/Shift+Enter, 8 annotations / 4 pins / five highlight colours, pins after Shiki activation, document switching and streaming chunk headings/stats; a 3-rep matrix measured open, 8 s scroll, search, 120 real file-append chunks and Shiki activation (see [Performance](#performance)). The temporary harness and raw results live under `.local/perf/` and are not shipped.
 
 ## License
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-better-markdown-reading",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Better Markdown Reading for DeepSeek Harness: calm typography, typeset math in the outline, reading themes, in-place annotations, document search, and selection-to-Agent.",
   "license": "MIT",
   "type": "module",

@@ -20,6 +20,13 @@ const MATH_HTML_CLASS = 'katex-html'
 const MATH_ML_CLASS = 'katex-mathml'
 const MATH_ERROR_CLASS = 'katex-error'
 const STRIPPED_MATH_ATTRIBUTES = new Set(['id', 'href', 'xlink:href', 'tabindex'])
+// Headings stay mounted while a response streams; their text only changes for
+// the tail heading. Cache the extracted segments by element so heading
+// collection is O(new/changed headings + one cheap signature) instead of
+// walking and cloning every KaTeX subtree on each streaming update.
+const extractionCache = new WeakMap()
+const mathHtmlCache = new WeakMap()
+const modelModes = new WeakMap()
 
 /** Collapse layout whitespace in the same way the previous textContent pipeline did. */
 export function normalizeHeadingText(value) {
@@ -128,7 +135,7 @@ function serializeHeadingMath(element) {
   }
 }
 
-function createCollector(includeHtml) {
+function createCollector(includeHtml, keepMathElement = false) {
   const segments = []
   const pushText = value => {
     const text = String(value ?? '')
@@ -143,6 +150,7 @@ function createCollector(includeHtml) {
     if (tex === '') return false
     const segment = { type: 'math', tex, display: display === true, html: '' }
     if (includeHtml) segment.html = serializeHeadingMath(element)
+    else if (keepMathElement) segment.mathEl = element
     segments.push(segment)
     return true
   }
@@ -164,15 +172,40 @@ function createCollector(includeHtml) {
 /**
  * Extract a heading's structured content from its rendered DOM.
  * @param {Element} element - rendered h1–h6.
- * @param {{ includeHtml?: boolean }} [options] - omit rendered KaTeX clones for plain-text-only callers.
+ * @param {{ includeHtml?: boolean, keepMathElement?: boolean }} [options] - omit rendered KaTeX clones for plain-text-only callers;
+ *   `keepMathElement` retains the source `.katex` element so HTML can be hydrated lazily later.
  * @returns {{ text: string, segments: Array<{type:'text', value:string}|{type:'math', tex:string, display:boolean, html?:string}> }}
  */
 export function extractHeadingContent(element, options = {}) {
   if (!element) return { text: '', segments: [] }
-  const collector = createCollector(options.includeHtml !== false)
+  const collector = createCollector(options.includeHtml !== false, options.keepMathElement === true)
   for (const child of childNodesOf(element)) collector.visit(child)
   const text = joinHeadingSegments(collector.segments)
   return text === '' ? { text: '', segments: [] } : { text, segments: collector.segments }
+}
+
+/**
+ * Return (and cache) the sanitised KaTeX HTML for a lazily collected math
+ * segment. Serialising on demand keeps a math-heavy document's initial render
+ * free of outline-only clone work; only headings actually painted hydrate.
+ * @param {object} segment - math segment from a heading model.
+ * @returns {string} safe HTML, or '' when no rendered math source is available.
+ */
+export function headingMathHtml(segment) {
+  if (!segment || segment.type !== 'math') return ''
+  if (typeof segment.html === 'string' && segment.html !== '') return segment.html
+  const source = segment.mathEl
+  if (!source || typeof source !== 'object') return ''
+  // Key by the extraction-owned segment, not the DOM element: a heading can
+  // reuse its KaTeX root while its formula changes, and that creates fresh
+  // segments with a fresh signature.
+  let html = mathHtmlCache.get(segment)
+  if (html === undefined) {
+    html = serializeHeadingMath(source)
+    mathHtmlCache.set(segment, html)
+  }
+  if (html !== '') segment.html = html
+  return html
 }
 
 /** Canonical plain heading text (formulas as TeX) without cloning any DOM. */
@@ -183,28 +216,80 @@ export function plainTextFromHeading(element) {
 /**
  * Build outline entries from all rendered headings, preserving document order,
  * original heading indices for ids, and excluding headings with no readable text.
+ * Pass the previous list to reuse unchanged models across streaming updates; the
+ * same array is returned when nothing changed so callers can skip a render.
+ * With `lazyMathHtml`, math segments keep their source element and serialise
+ * sanitised KaTeX HTML only when a rendered heading asks for it.
+ * @param {Element} root - rendered Markdown region.
+ * @param {readonly object[] | null} [previous] - models from the preceding collection.
+ * @param {{ lazyMathHtml?: boolean }} [options]
  */
-export function collectHeadingModels(root) {
+export function collectHeadingModels(root, previous = null, options = {}) {
   if (!root || typeof root.querySelectorAll !== 'function') return []
-  return [...root.querySelectorAll(HEADING_SELECTOR)].map((element, index) => {
-    const { text, segments } = extractHeadingContent(element)
-    return {
-      id: `heading-${index}`,
-      level: Number(String(element.tagName ?? '').slice(1)),
-      text,
-      segments,
-      el: element,
+  const lazyMathHtml = options.lazyMathHtml === true
+  const priorByElement = new Map()
+  let sameAsPrevious = Array.isArray(previous)
+  if (sameAsPrevious) {
+    for (const model of previous) if (model?.el) priorByElement.set(model.el, model)
+  }
+  const models = []
+  const elements = [...root.querySelectorAll(HEADING_SELECTOR)]
+  for (let index = 0; index < elements.length; index += 1) {
+    const element = elements[index]
+    const level = Number(String(element.tagName ?? '').slice(1))
+    const katexCount = name => (
+      typeof element.getElementsByClassName === 'function' ? element.getElementsByClassName(name).length : 0
+    )
+    const structure = `${katexCount('katex')}:${katexCount('katex-display')}:${katexCount('katex-error')}`
+    const signature = `${level}\u0000${structure}\u0000${element.textContent ?? ''}`
+    const cacheKey = `${signature}\u0000${lazyMathHtml ? 'lazy' : 'full'}`
+    let extraction = extractionCache.get(element)
+    if (extraction === undefined || extraction.key !== cacheKey) {
+      extraction = {
+        key: cacheKey,
+        ...extractHeadingContent(element, lazyMathHtml ? { includeHtml: false, keepMathElement: true } : undefined),
+      }
+      extractionCache.set(element, extraction)
     }
-  }).filter(heading => heading.text !== '')
+    if (extraction.text === '') continue
+    const id = `heading-${index}`
+    const prior = priorByElement.get(element)
+    const model = prior && prior.id === id && prior.level === level && prior.text === extraction.text
+      && prior.segments === extraction.segments
+      && modelModes.get(prior) === lazyMathHtml
+      ? prior
+      : { id, level, text: extraction.text, segments: extraction.segments, el: element }
+    if (model !== prior) modelModes.set(model, lazyMathHtml)
+    models.push(model)
+    if (sameAsPrevious && previous[models.length - 1] !== model) sameAsPrevious = false
+  }
+  if (sameAsPrevious && models.length === previous.length) return previous
+  return models
 }
 
 /**
  * Find the nearest plain heading at or before a selection Range. Reads the
  * structured headings so a selected formula yields its TeX label instead of
- * duplicated KaTeX glyphs.
+ * duplicated KaTeX glyphs. Passing the cached `models` skips any DOM parsing.
+ * @param {Element} root - rendered Markdown region (fallback discovery path).
+ * @param {Range} range - live selection range.
+ * @param {readonly object[] | null} [models] - cached models from collectHeadingModels.
  */
-export function findHeadingPlainTextForRange(root, range) {
-  if (!root || !range || typeof root.querySelectorAll !== 'function') return ''
+export function findHeadingPlainTextForRange(root, range, models = null) {
+  if (!root || !range) return ''
+  if (Array.isArray(models) && models.length > 0) {
+    let heading = ''
+    for (const model of models) {
+      const element = model.el
+      if (!element) continue
+      if (element.contains(range.startContainer)) { heading = model.text; break }
+      const relation = element.compareDocumentPosition(range.startContainer)
+      if ((relation & 4) !== 0) heading = model.text
+      else if ((relation & 2) !== 0) break
+    }
+    return heading
+  }
+  if (typeof root.querySelectorAll !== 'function') return ''
   let heading = ''
   for (const element of root.querySelectorAll(HEADING_SELECTOR)) {
     const text = plainTextFromHeading(element)

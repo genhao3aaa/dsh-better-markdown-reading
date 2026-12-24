@@ -9,8 +9,8 @@ This document is the maintainer checklist for publishing Better Markdown Reading
 | Repository | `dsh-better-markdown-reading` |
 | Description | `Markdown reader for DeepSeek Harness file previews: typography and reading themes, in-document find, in-place highlights and notes, and selection-to-Agent questions.` |
 | Topics | `deepseek-harness`, `dsh`, `dsh-plugin`, `markdown`, `markdown-reader`, `reader`, `typography`, `annotations`, `katex` |
-| Release tag | `v1.0.0` |
-| Release asset | `dsh-better-markdown-reading-1.0.0.tgz` |
+| Release tag | `v1.0.1` |
+| Release asset | `dsh-better-markdown-reading-1.0.1.tgz` |
 | Catalog category | `docs` |
 
 `dsh-plugin` is required by the [awesome-dsh-plugin submission rules](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/blob/main/contributing.md). The other topics are descriptive and optional.
@@ -77,14 +77,14 @@ This document is the maintainer checklist for publishing Better Markdown Reading
 
    ```sh
    pnpm pack --pack-destination dist
-   tar -tzf dist/dsh-better-markdown-reading-1.0.0.tgz
+   tar -tzf dist/dsh-better-markdown-reading-1.0.1.tgz
    ```
 
    The listing must contain `package/package.json`, `package/cordis.patch.yml`, `package/lib/index.js`, `package/lib/client.js`, `package/locale/en.json`, `package/locale/zh.json`, `package/icon.svg`, both READMEs, and `LICENSE`. It must not contain `node_modules`, scratch files, credentials, or local notes.
 9. **Test the packed artifact in a clean profile** (not the linked development profile):
 
    ```sh
-   dsh plugin --profile bmr-smoke add ./dist/dsh-better-markdown-reading-1.0.0.tgz
+   dsh plugin --profile bmr-smoke add ./dist/dsh-better-markdown-reading-1.0.1.tgz
    dsh --profile bmr-smoke --dump-config
    ```
 
@@ -96,19 +96,19 @@ This document is the maintainer checklist for publishing Better Markdown Reading
 git init -b main
 git add .
 git status --short
-git commit -m "Release v1.0.0"
-git tag -a v1.0.0 -m "v1.0.0"
+git commit -m "Release v1.0.1"
+git tag -a v1.0.1 -m "v1.0.1"
 git remote add origin https://github.com/genhao3aaa/dsh-better-markdown-reading.git
 git push -u origin main
-git push origin v1.0.0
-gh release create v1.0.0 dist/dsh-better-markdown-reading-1.0.0.tgz --title "v1.0.0" --generate-notes
+git push origin v1.0.1
+gh release create v1.0.1 dist/dsh-better-markdown-reading-1.0.1.tgz --title "v1.0.1" --generate-notes
 ```
 
 Alternatively, create the repository first with `gh repo create genhao3aaa/dsh-better-markdown-reading --public --source . --remote origin --push` and then push the tag and create the release.
 
 Verify the public asset URL:
 
-`https://github.com/genhao3aaa/dsh-better-markdown-reading/releases/download/v1.0.0/dsh-better-markdown-reading-1.0.0.tgz`
+`https://github.com/genhao3aaa/dsh-better-markdown-reading/releases/download/v1.0.1/dsh-better-markdown-reading-1.0.1.tgz`
 
 ## Submit to the DSH plugin catalog
 
@@ -121,7 +121,7 @@ category: docs
 description:
   en: "A Markdown reader for DeepSeek Harness file previews: typography and reading themes, in-document find, in-place highlights and notes, and selection-to-Agent questions."
   zh: "为 DeepSeek Harness 的 Markdown 文件预览提供精读体验：排版与阅读底色、全文查找、原位高亮与批注，并可选中文字直接问 Agent。"
-tarball: https://github.com/genhao3aaa/dsh-better-markdown-reading/releases/download/v1.0.0/dsh-better-markdown-reading-1.0.0.tgz
+tarball: https://github.com/genhao3aaa/dsh-better-markdown-reading/releases/download/v1.0.1/dsh-better-markdown-reading-1.0.1.tgz
 ```
 
 Do not add comments to the YAML file. The English description must be a single line ending with a period; quote it because it contains `: `. The repository must be at least one day old, carry the `dsh-plugin` topic, and contain working code. Do not open a plugin-entry PR against dsh-market itself.
